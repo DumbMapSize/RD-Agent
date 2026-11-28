@@ -1,9 +1,12 @@
+import os
 import re
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import pandas as pd
+import yaml
+from jinja2 import Template, TemplateError
 from mlflow.tracking import MlflowClient
 
 from rdagent.components.coder.model_coder.conf import MODEL_COSTEER_SETTINGS
@@ -15,6 +18,7 @@ _TRAINING_METRIC_VALUE_PATTERN = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?
 _CHECKPOINT_METRIC_PATTERN = r"(?:loss|ic|rank_ic|icir|topk_precision@\d+)"
 _TRAINING_SCORE_PATTERN = rf"(?:{_TRAINING_METRIC_VALUE_PATTERN}|unavailable)"
 _TRAINING_LOG_SUMMARY_PATTERNS = (
+    re.compile(r"^Multi-fold run: fold=.+; seed=-?\d+$"),
     re.compile(
         rf"^RD-Agent training context \(authoritative\): optimizer=(?:adam|adamw|sgd); "
         rf"loss=(?:mse|mae|huber|pairwise|listnet|tail_listnet|ordinal); batch_mode=(?:sample|date); "
@@ -60,6 +64,19 @@ def _extract_training_log_summary(execute_qlib_log: str) -> str:
     return "\n".join(matches)
 
 
+def _uses_multi_fold(config_path: Path, run_env: dict) -> bool:
+    try:
+        source = config_path.read_text(encoding="utf-8")
+        if "multi_fold" not in source:
+            return False
+        env = {key: str(value) for key, value in run_env.items()}
+        config = yaml.safe_load(Template(source).render({**os.environ, **env}))
+        return isinstance(config, dict) and bool(config.get("multi_fold"))
+    except (OSError, TemplateError, yaml.YAMLError):
+        # Let qrun handle missing files and invalid legacy configuration.
+        return False
+
+
 class QlibFBWorkspace(FBWorkspace):
     def __init__(self, template_folder_path: Path, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -83,14 +100,29 @@ class QlibFBWorkspace(FBWorkspace):
         report_path.unlink(missing_ok=True)
         # QLib records _QLIB_* environment variables as parameters on the actual run.
         execution_id = uuid4().hex
+        env = {**(run_env or {}), "_QLIB_RDAGENT_EXECUTION_ID": execution_id}
+        command = "qrun"
+        run_kwargs = {}
+        if _uses_multi_fold(self.workspace_path / qlib_config_name, env):
+            command = "python -m rdagent.scenarios.qlib.experiment.multi_fold_eval"
+            source = Path(__file__).resolve().parents[3]
+            python_path = str(source.parent)
+            if MODEL_COSTEER_SETTINGS.env_type == "docker":
+                python_path = "/workspace/rdagent-source"
+                run_kwargs["running_extra_volume"] = {
+                    str(source): {"bind": f"{python_path}/rdagent", "mode": "ro"}
+                }
+            inherited_path = env.get("PYTHONPATH", os.environ.get("PYTHONPATH"))
+            env["PYTHONPATH"] = ":".join(filter(None, (python_path, inherited_path)))
         result = qtde.run(
             local_path=str(self.workspace_path),
-            entry=f"qrun {qlib_config_name}",
-            env={**(run_env or {}), "_QLIB_RDAGENT_EXECUTION_ID": execution_id},
+            entry=f"{command} {qlib_config_name}",
+            env=env,
+            **run_kwargs,
         )
         logger.log_object(result.stdout, tag="Qlib_execute_log")
         if result.exit_code != 0:
-            return None, f"qrun exited with code {result.exit_code}:\n{result.stdout}"
+            return None, f"{command} exited with code {result.exit_code}:\n{result.stdout}"
 
         store = self.workspace_path.resolve() / "mlruns"
         try:

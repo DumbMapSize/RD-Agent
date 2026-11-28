@@ -80,6 +80,21 @@ def test_extract_training_log_summary_preserves_structured_checkpoint_evidence()
     assert _extract_training_log_summary(qlib_log) == "\n".join(expected)
 
 
+def test_extract_training_log_summary_keeps_fold_markers_in_fit_order() -> None:
+    expected = [
+        line
+        for fold in ("F1_2022_2023", "F2_2023_2025", "F3_2025_2026")
+        for line in (
+            f"Multi-fold run: fold={fold}; seed=42",
+            "Epoch0: train_loss=0.001; valid_loss=0.002; lr=0.00015",
+            "best checkpoint: metric=loss; direction=minimize; value=0.002; epoch=0",
+        )
+    ]
+    qlib_log = "\n".join(["Multi-fold run: fold=bad; seed=abc", *expected])
+
+    assert _extract_training_log_summary(qlib_log).splitlines() == expected
+
+
 def test_extract_training_log_summary_rejects_mismatched_structured_checkpoint_metrics() -> None:
     qlib_log = (
         "Epoch0: train_loss=0.001200; valid_loss=0.001300; "

@@ -162,7 +162,7 @@ qlib_factor_from_report_rich_style_description : |-
 qlib_factor_experiment_setting: |-
   | Dataset 📊 | Model 🤖    | Factors 🌟       | Data Split  🧮                                   |
   |---------|----------|---------------|-------------------------------------------------|
-  | CSI300  | LGBModel | Alpha158 Plus | Train: 2017-09-04 to 2023-02-23 <br> Valid: 2023-02-28 to 2025-02-25 <br> Test &nbsp;: 2025-02-28 to 2026-09-10 |
+  | CSI300 | LightGBM (3-seed rank average) or SOTA PyTorch NN (1 seed) | Alpha158 Plus | R3: 3-year rolling train + 1-year validation per fold <br> Test F1: 2022-03-01..2023-08-31 <br> F2: 2023-09-01..2025-02-27 <br> F3: 2025-02-28..2026-09-10 |
 
 
 qlib_model_background: |-
@@ -258,4 +258,4 @@ qlib_model_rich_style_description: |-
 qlib_model_experiment_setting: |-
   | Dataset 📊 | Model 🤖    | Factors 🌟       | Data Split  🧮                                   |
   |---------|----------|---------------|-------------------------------------------------|
-  | CSI300  | RDAgent-dev | Alpha158  | Train: 2017-09-04 to 2023-02-23 <br> Valid: 2023-02-28 to 2025-02-25 <br> Test &nbsp;: 2025-02-28 to 2026-09-10 |
+  | CSI300 | RDAgent-dev PyTorch NN (1 seed), LightGBM baseline (3-seed rank average) | Alpha158 or Alpha158 Plus | R3: 3-year rolling train + 1-year validation per fold <br> Test F1: 2022-03-01..2023-08-31 <br> F2: 2023-09-01..2025-02-27 <br> F3: 2025-02-28..2026-09-10 |

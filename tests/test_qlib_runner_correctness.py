@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pandas as pd
+import pytest
 
 from rdagent.components.coder.CoSTEER.evaluators import CoSTEERMultiFeedback
 from rdagent.components.coder.factor_coder.factor import FactorTask
@@ -12,6 +13,11 @@ from rdagent.scenarios.qlib.developer.model_runner import QlibModelRunner
 from rdagent.scenarios.qlib.experiment.factor_experiment import QlibFactorExperiment
 from rdagent.scenarios.qlib.experiment.model_experiment import QlibModelExperiment
 from rdagent.components.coder.model_coder.model import ModelTask
+
+
+@pytest.fixture(autouse=True)
+def no_market_data(monkeypatch):
+    monkeypatch.setattr(factor_runner_module, "_alpha158_reference", Mock(return_value=None))
 
 
 def _factor_frame(name: str, dates: list[str], values: list[float]) -> pd.DataFrame:
@@ -25,7 +31,7 @@ def _factor_frame(name: str, dates: list[str], values: list[float]) -> pd.DataFr
 def test_factor_runner_preserves_sota_rows_when_new_factor_is_sparse(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(RD_AGENT_SETTINGS, "workspace_path", tmp_path / "workspaces")
     baseline = QlibFactorExperiment(sub_tasks=[])
-    accepted = QlibFactorExperiment(sub_tasks=[])
+    accepted = QlibFactorExperiment(sub_tasks=[FactorTask("sota", "sota", "sota", variables={})])
     candidate = QlibFactorExperiment(sub_tasks=[], based_experiments=[baseline, accepted])
     baseline.result = pd.Series({"IC": 0.01})
     accepted.result = pd.Series({"IC": 0.02})
@@ -41,7 +47,6 @@ def test_factor_runner_preserves_sota_rows_when_new_factor_is_sparse(monkeypatch
         lambda value, **kwargs: new if value is candidate else sota,
     )
     runner = QlibFactorRunner(SimpleNamespace())
-    monkeypatch.setattr(runner, "deduplicate_new_factors", lambda _sota, retained: retained)
     candidate.experiment_workspace.execute = Mock(return_value=(pd.Series({"IC": 0.03}), "ok"))
 
     runner.develop(candidate)
@@ -150,7 +155,7 @@ def test_model_runner_forwards_supported_training_hyperparameters() -> None:
 def test_factor_runner_keeps_only_partially_deduplicated_factor_state(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(RD_AGENT_SETTINGS, "workspace_path", tmp_path / "workspaces")
     baseline = QlibFactorExperiment(sub_tasks=[])
-    accepted = QlibFactorExperiment(sub_tasks=[])
+    accepted = QlibFactorExperiment(sub_tasks=[FactorTask("sota", "sota", "sota", variables={})])
     candidate = QlibFactorExperiment(
         sub_tasks=[
             FactorTask("duplicate", "duplicate", "duplicate", variables={}),
@@ -166,21 +171,18 @@ def test_factor_runner_keeps_only_partially_deduplicated_factor_state(monkeypatc
         [SimpleNamespace(name="duplicate"), SimpleNamespace(name="novel")]
     )
 
-    sota = _factor_frame("sota", ["2026-01-05", "2026-01-06"], [1.0, 2.0])
-    new = pd.concat(
-        [
-            _factor_frame("duplicate", ["2026-01-05", "2026-01-06"], [1.0, 2.0]),
-            _factor_frame("novel", ["2026-01-05", "2026-01-06"], [2.0, 1.0]),
-        ],
-        axis=1,
+    index = pd.MultiIndex.from_product(
+        [pd.to_datetime(["2026-01-05", "2026-01-06"]), list("abcd")],
+        names=["datetime", "instrument"],
     )
+    sota = pd.DataFrame({"sota": [1., 2., 3., 4.] * 2}, index=index)
+    new = pd.DataFrame({"duplicate": sota["sota"], "novel": [1., -1., -1., 1.] * 2}, index=index)
     monkeypatch.setattr(
         factor_runner_module,
         "process_factor_data",
         lambda value, **kwargs: new if value is candidate else sota,
     )
     runner = QlibFactorRunner(SimpleNamespace())
-    monkeypatch.setattr(runner, "deduplicate_new_factors", lambda _sota, factors: factors[["novel"]])
     candidate.experiment_workspace.execute = Mock(return_value=(pd.Series({"IC": 0.03}), "ok"))
 
     runner.develop(candidate)
@@ -226,24 +228,30 @@ def test_factor_runner_reuses_sota_model_training_config_and_adapter(monkeypatch
     )
     candidate.base_features = {}
 
-    sota = _factor_frame("sota", ["2026-01-05", "2026-01-06"], [1.0, 2.0])
     new = _factor_frame("new", ["2026-01-05", "2026-01-06"], [2.0, 1.0])
     monkeypatch.setattr(
         factor_runner_module,
         "process_factor_data",
-        lambda value, **kwargs: new if value is candidate else sota,
+        lambda value, **kwargs: new,
     )
     runner = QlibFactorRunner(SimpleNamespace())
-    monkeypatch.setattr(runner, "deduplicate_new_factors", lambda _sota, factors: factors)
     candidate.experiment_workspace.inject_files = Mock(wraps=candidate.experiment_workspace.inject_files)
     candidate.experiment_workspace.execute = Mock(return_value=(pd.Series({"IC": 0.04}), "ok"))
+    config_name = "conf_combined_factors_sota_model.yaml"
+    config_path = candidate.experiment_workspace.workspace_path / config_name
+    config_path.write_text(config_path.read_text().replace("market: &market csi300", "market: &market csi500"))
 
     runner.develop(candidate)
 
+    factor_runner_module._alpha158_reference.assert_called_once()
+    assert factor_runner_module._alpha158_reference.call_args.args[1:] == ("csi500", "2017-09-04", "2026-09-14")
     injected_names = [set(call.kwargs) for call in candidate.experiment_workspace.inject_files.call_args_list]
     assert {"model.py"} in injected_names
     assert {"rdagent_general_ptnn.py"} in injected_names
-    run_env = candidate.experiment_workspace.execute.call_args.kwargs["run_env"]
+    execute_kwargs = candidate.experiment_workspace.execute.call_args.kwargs
+    assert execute_kwargs["qlib_config_name"] == config_name
+    run_env = execute_kwargs["run_env"]
+    assert run_env["num_features"] == str(RD_AGENT_SETTINGS.initial_fator_library_size + 1)
     assert run_env["optimizer"] == "adamw"
     assert run_env["loss"] == "tail_listnet"
     assert run_env["loss_temperature"] == "0.8"

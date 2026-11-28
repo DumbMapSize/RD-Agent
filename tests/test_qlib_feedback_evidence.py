@@ -89,7 +89,35 @@ def test_nonfinite_and_insufficient_samples_remain_unavailable_not_zero(tmp_path
     evidence = module._experiment_evidence(exp)
     assert evidence["topk_labels"]["mean_excess_label"] is None
     assert evidence["topk_labels"]["quarterly_excess_label"]["2026Q1"]["valid_days"] == 0
+    if kind == "all_scores_nan":
+        assert evidence["prediction"]["finite_fraction"] == 0
+        assert evidence["topk_labels"]["mean_label_coverage"] == 0
     json.dumps(evidence, allow_nan=False)
+
+
+def test_topk_label_coverage_counts_dates_with_no_finite_scores(tmp_path):
+    exp, artifacts = _experiment(tmp_path)
+    file = artifacts / "pred.pkl"
+    scores = pd.read_pickle(file)
+    scores.iloc[:4] = np.nan
+    scores.to_pickle(file)
+
+    tail = module._experiment_evidence(exp)["topk_labels"]
+
+    assert tail["mean_label_coverage"] == pytest.approx(2 / 3)
+    assert tail["quarterly_excess_label"]["2026Q1"]["valid_days"] == 1
+
+
+@pytest.mark.parametrize("summary", ["{", '{"folds": [], "seeds": [42], "overall": {"rank_ic": NaN}}'])
+def test_invalid_multi_fold_summary_keeps_other_feedback_evidence(tmp_path, summary):
+    exp, artifacts = _experiment(tmp_path)
+    (artifacts / "multi_fold_summary.json").write_text(summary)
+
+    current = json.loads(module._comparison_evidence(exp, None).splitlines()[-1])["Current"]
+
+    assert "multi_fold" not in current and current["multi_fold_unavailable_reason"]
+    assert current["prediction"]["finite_fraction"] == 1
+    assert current["topk_labels"]["mean_excess_label"] == pytest.approx(.3)
 
 
 @pytest.mark.parametrize("fault", ["missing", "ambiguous", "wrong_report", "bad_pickle"])

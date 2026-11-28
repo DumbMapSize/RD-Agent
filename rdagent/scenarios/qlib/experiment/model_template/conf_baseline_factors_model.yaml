@@ -25,8 +25,8 @@ data_handler_config: &data_handler_config
           kwargs:
               fields_group: feature
               clip_outlier: true
-              fit_start_time: 2017-09-04
-              fit_end_time: 2023-02-23
+              fit_start_time: 2021-02-22
+              fit_end_time: 2024-02-21
         - class: Fillna
           kwargs:
               fields_group: feature
@@ -50,7 +50,7 @@ port_analysis_config: &port_analysis_config
             n_drop: 2
             forbid_all_trade_at_limit: false
     backtest:
-        start_time: 2025-03-03
+        start_time: 2022-03-02
         end_time: 2026-09-11
         account: 100000000
         benchmark: *benchmark
@@ -62,6 +62,24 @@ port_analysis_config: &port_analysis_config
             open_cost: 0.0005
             close_cost: 0.0010
             min_cost: 5
+
+multi_fold:
+    folds:
+        - name: F1_2022_2023
+          train: [2018-02-22, 2021-02-19]
+          valid: [2021-02-24, 2022-02-24]
+          test: [2022-03-01, 2023-08-31]
+        - name: F2_2023_2025
+          train: [2019-08-26, 2022-08-24]
+          valid: [2022-08-29, 2023-08-29]
+          test: [2023-09-01, 2025-02-27]
+        - name: F3_2025_2026
+          train: [2021-02-22, 2024-02-21]
+          valid: [2024-02-26, 2025-02-25]
+          test: [2025-02-28, 2026-09-10]
+    seeds: [42]
+    blend: rank_avg
+
 task:
     model:
         class: GeneralPTNN
@@ -113,8 +131,8 @@ task:
                 module_path: qlib.contrib.data.handler
                 kwargs: *data_handler_config
             segments:
-                train: [2017-09-04, 2023-02-23]
-                valid: [2023-02-28, 2025-02-25]
+                train: [2021-02-22, 2024-02-21]
+                valid: [2024-02-26, 2025-02-25]
                 test: [2025-02-28, 2026-09-10]
             {% if step_len %}step_len: {{ step_len }}{% endif %}
     record: 

@@ -1,13 +1,14 @@
+import os
+from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
-from pandarallel import pandarallel
-
-from rdagent.core.conf import RD_AGENT_SETTINGS
-
-pandarallel.initialize(verbose=1)
+import yaml
+from jinja2 import Template, TemplateError
 
 from rdagent.components.runner import CachedRunner
+from rdagent.core.conf import RD_AGENT_SETTINGS
 from rdagent.core.exception import FactorEmptyError
 from rdagent.log import rdagent_logger as logger
 from rdagent.scenarios.qlib.developer.utils import process_factor_data
@@ -30,6 +31,134 @@ DIRNAME_local = Path.cwd()
 #         de.run(local_path=self.ws_path, entry="qrun conf_baseline.yaml")
 
 # TODO: supporting multiprocessing and keep previous results
+
+_MIN_COVERAGE = 0.50
+_MIN_DISPERSION = 1e-12
+_MAX_CORRELATION = 0.95
+
+
+@lru_cache(maxsize=1)
+def _alpha158_reference(init_config: str, market: str, start: str, end: str) -> pd.DataFrame:
+    import qlib
+    from qlib.contrib.data.loader import Alpha158DL
+
+    kwargs = yaml.safe_load(init_config)
+    qlib.init(**{**kwargs, "expression_cache": None, "dataset_cache": None})
+    return Alpha158DL().load(instruments=market, start_time=start, end_time=end)["feature"]
+
+
+def _load_alpha158_reference(
+    exp: QlibFactorExperiment, config_name: str = "conf_combined_factors.yaml", run_env: dict | None = None
+) -> pd.DataFrame | None:
+    workspace = exp.experiment_workspace
+    config_path = workspace.workspace_path / config_name
+    try:
+        if config_path.exists():
+            config_text = config_path.read_text(encoding="utf-8")
+        else:
+            config_text = getattr(workspace, "file_dict", {}).get(config_path.name)
+        if config_text is None:
+            return None
+        config = yaml.safe_load(Template(config_text).render({**os.environ, **(run_env or {})}))
+        data = config["data_handler_config"]
+        qlib_init = config["qlib_init"]
+        provider = getattr(workspace, "provider", None)
+        if provider is not None:
+            qlib_init["provider_uri"] = str(provider)
+        return _alpha158_reference(
+            yaml.safe_dump(qlib_init, sort_keys=True),
+            data.get("instruments") or config["market"],
+            str(data["start_time"]),
+            str(data["end_time"]),
+        )
+    except (ImportError, OSError, KeyError, RuntimeError, TypeError, ValueError, TemplateError, yaml.YAMLError) as exc:
+        logger.warning(f"Alpha158 reference unavailable: {exc}")
+        return None
+
+
+def _center_finite(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    finite = np.isfinite(values)
+    values = np.where(finite, values, 0.0)
+    # Scale before subtracting means so large finite inputs cannot overflow.
+    scale = np.abs(values).max(axis=0)
+    values /= np.where(scale > 0, scale, 1.0)
+    mean = values.sum(axis=0) / np.maximum(finite.sum(axis=0), 1)
+    return np.where(finite, values - mean, 0.0), finite.astype(float)
+
+
+def _daily_mean_abs_corr(candidates: pd.DataFrame, library: pd.DataFrame) -> np.ndarray:
+    """Average pairwise-complete cross-sectional Pearson magnitudes across dates."""
+    new = candidates.to_numpy(dtype=float, na_value=np.nan)
+    refs = library.to_numpy(dtype=float, na_value=np.nan)
+    shape = (new.shape[1], refs.shape[1])
+    total = np.zeros(shape)
+    days = np.zeros(shape, dtype=int)
+    for rows in candidates.groupby(level="datetime", sort=False).indices.values():
+        if len(rows) < 2:
+            continue
+        x, x_finite = _center_finite(new[rows])
+        y, y_finite = _center_finite(refs[rows])
+        pairs = x_finite.T @ y_finite
+        count = np.maximum(pairs, 1)
+        sx, sy = x.T @ y_finite, x_finite.T @ y
+        sxx, syy = (x**2).T @ y_finite, x_finite.T @ (y**2)
+        vx, vy = sxx - sx**2 / count, syy - sy**2 / count
+        eps = np.finfo(float).eps
+        valid = (pairs >= 2) & (vx > eps * sxx) & (vy > eps * syy)
+        cov = x.T @ y - sx * sy / count
+        denom = np.sqrt(np.maximum(vx, 0) * np.maximum(vy, 0))
+        corr = np.divide(np.abs(cov), denom, out=np.zeros(shape), where=valid & (denom > 0))
+        total += corr.clip(0, 1)
+        days += valid & (denom > 0)
+    return np.divide(total, days, out=np.full(shape, np.nan), where=days > 0)
+
+
+def _normalize_factor_index(frame: pd.DataFrame) -> pd.DataFrame:
+    levels = ["datetime", "instrument"]
+    return frame if frame.index.names == levels else frame.reorder_levels(levels)
+
+
+def _filter_new_factors(
+    new: pd.DataFrame, sota: pd.DataFrame | None, alpha158: pd.DataFrame | None
+) -> tuple[pd.DataFrame, dict[str, str]]:
+    new = _normalize_factor_index(new)
+    references = [_normalize_factor_index(frame) for frame in (alpha158, sota) if frame is not None and not frame.empty]
+    index = references[0].index if references else new.index
+    numeric = new.reindex(index).astype(float)
+    finite = numeric.where(np.isfinite(numeric))
+    coverage = finite.notna().mean()
+    disp = (
+        finite.std()
+        if index.get_level_values("instrument").nunique() == 1
+        else finite.groupby(level="datetime", sort=False).std().max()
+    )
+    contains_inf = np.isinf(numeric.to_numpy()).any(axis=0)
+    rejected = {}
+    for i, name in enumerate(new.columns):
+        if contains_inf[i]:
+            rejected[name] = "contains non-finite inf"
+        elif coverage[name] < _MIN_COVERAGE:
+            rejected[name] = f"coverage {coverage[name]:.2f} < {_MIN_COVERAGE:.2f}"
+        elif not disp[name] > _MIN_DISPERSION:
+            rejected[name] = "constant cross-section"
+
+    candidates = numeric.drop(columns=rejected)
+    if candidates.empty:
+        return new.iloc[:, :0], rejected
+    library = pd.concat([ref.reindex(index) for ref in references] + [candidates], axis=1, copy=False)
+    correlations = _daily_mean_abs_corr(candidates, library)
+    reference_count = library.shape[1] - candidates.shape[1]
+    retained = []
+    comparison_columns = list(range(reference_count))
+    for i, name in enumerate(candidates.columns):
+        matches = [j for j in comparison_columns if correlations[i, j] >= _MAX_CORRELATION]
+        if matches:
+            j = max(matches, key=lambda match: correlations[i, match])
+            rejected[name] = f"|corr|={correlations[i, j]:.2f} >= {_MAX_CORRELATION:.2f} with {library.columns[j]}"
+        else:
+            retained.append(name)
+            comparison_columns.append(reference_count + i)
+    return new.loc[:, retained], rejected
 
 
 class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
@@ -61,7 +190,7 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
         concat_feature = pd.concat([SOTA_feature, new_feature], axis=1)
         IC_max = (
             concat_feature.groupby("datetime")
-            .parallel_apply(
+            .apply(
                 lambda x: self.calculate_information_coefficient(x, SOTA_feature.shape[1], new_feature.shape[1])
             )
             .mean()
@@ -94,7 +223,7 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
         exp.prop_dev_feedback.feedback_list = [
             exp.prop_dev_feedback.feedback_list[index] for index in retained_indices
         ]
-        logger.info(f"Removed correlated factors from experiment state: {sorted(deduplicated_factor_names)}")
+        logger.info(f"Removed pre-fit rejected factors from experiment state: {sorted(deduplicated_factor_names)}")
 
     def develop(self, exp: QlibFactorExperiment) -> QlibFactorExperiment:
         """
@@ -109,11 +238,13 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
             SOTA_factor = None
             # Filter and retain only QlibFactorExperiment instances
             sota_factor_experiments_list = [
-                base_exp for base_exp in exp.based_experiments if isinstance(base_exp, QlibFactorExperiment)
+                base_exp
+                for base_exp in exp.based_experiments
+                if isinstance(base_exp, QlibFactorExperiment) and base_exp.sub_tasks
             ]
-            if len(sota_factor_experiments_list) > 1:
+            if sota_factor_experiments_list:
                 logger.info(f"SOTA factor processing ...")
-                SOTA_factor = process_factor_data(sota_factor_experiments_list)
+                SOTA_factor = _normalize_factor_index(process_factor_data(sota_factor_experiments_list))
 
             logger.info(f"New factor processing ...")
             # Process the new factors data
@@ -122,18 +253,28 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
             if new_factors.empty:
                 raise FactorEmptyError("Factors failed to run on the full sample, this round of experiment failed.")
 
+            sota_model_exp = next(
+                (base_exp for base_exp in reversed(exp.based_experiments) if isinstance(base_exp, QlibModelExperiment)),
+                None,
+            )
+            config_name = "conf_combined_factors.yaml"
+            run_env = None
+            if sota_model_exp is not None:
+                config_name = "conf_combined_factors_sota_model.yaml"
+                sota_task = sota_model_exp.sub_tasks[0]
+                run_env = build_model_run_env(sota_task.training_hyperparameters, sota_task.model_type)
+
+            alpha158 = _load_alpha158_reference(exp, config_name, run_env)
+            new_factors, rejected = _filter_new_factors(new_factors, SOTA_factor, alpha158)
+            self._remove_deduplicated_factor_state(exp, set(rejected))
+            if rejected:
+                reasons = ", ".join(f"{name}: {reason}" for name, reason in rejected.items())
+                logger.info(f"Pre-fit factor rejections: {reasons}")
+                if new_factors.empty:
+                    raise FactorEmptyError(f"All new factors failed pre-fit hygiene: {reasons}")
+
             # Combine the SOTA factor and new factors if SOTA factor exists
             if SOTA_factor is not None and not SOTA_factor.empty:
-                original_new_factor_names = set(new_factors.columns)
-                new_factors = self.deduplicate_new_factors(SOTA_factor, new_factors)
-                if new_factors.empty:
-                    raise FactorEmptyError(
-                        "The factors generated in this round are highly similar to the previous factors. Please change the direction for creating new factors."
-                    )
-                self._remove_deduplicated_factor_state(
-                    exp,
-                    original_new_factor_names - set(new_factors.columns),
-                )
                 combined_factors = pd.concat([SOTA_factor, new_factors], axis=1)
             else:
                 combined_factors = new_factors
@@ -154,44 +295,19 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
             # Save the combined factors to the workspace
             combined_factors.to_parquet(target_path, engine="pyarrow")
 
-            # If model exp exists in the previous experiment
-            exist_sota_model_exp = False
-            for base_exp in reversed(exp.based_experiments):
-                if isinstance(base_exp, QlibModelExperiment):
-                    sota_model_exp = base_exp
-                    exist_sota_model_exp = True
-                    break
             logger.info(f"Experiment execution ...")
-            if exist_sota_model_exp:
+            if sota_model_exp is not None:
                 exp.experiment_workspace.inject_files(
                     **{"model.py": sota_model_exp.sub_workspace_list[0].file_dict["model.py"]}
                 )
                 inject_model_training_adapter(exp.experiment_workspace)
-                sota_task = sota_model_exp.sub_tasks[0]
-                env_to_use = build_model_run_env(
-                    sota_task.training_hyperparameters,
-                    sota_task.model_type,
-                    num_features=num_features,
-                )
-
-                # model + combined factors
-                result, stdout = exp.experiment_workspace.execute(
-                    qlib_config_name="conf_combined_factors_sota_model.yaml", run_env=env_to_use
-                )
+                run_env["num_features"] = str(num_features)
+                result, stdout = exp.experiment_workspace.execute(qlib_config_name=config_name, run_env=run_env)
             else:
-                # LGBM + combined factors
-                result, stdout = exp.experiment_workspace.execute(
-                    qlib_config_name=(
-                        f"conf_baseline.yaml" if len(exp.based_experiments) == 0 else "conf_combined_factors.yaml"
-                    )
-                )
+                result, stdout = exp.experiment_workspace.execute(qlib_config_name=config_name)
         else:
             logger.info(f"Experiment execution ...")
-            result, stdout = exp.experiment_workspace.execute(
-                qlib_config_name=(
-                    f"conf_baseline.yaml" if len(exp.based_experiments) == 0 else "conf_combined_factors.yaml"
-                )
-            )
+            result, stdout = exp.experiment_workspace.execute(qlib_config_name="conf_baseline.yaml")
 
         if result is None:
             logger.error(f"Failed to run this experiment, because {stdout}")

@@ -188,7 +188,7 @@ def _topk_label_diagnostic(scores: pd.Series, labels: pd.Series, topk: int) -> p
     enough_scores = finite.groupby(level="datetime").size() >= topk
     return pd.DataFrame({
         "excess_label": excess.where(enough_scores.reindex(excess.index, fill_value=False)),
-        "label_coverage": covered_weight / topk,
+        "label_coverage": covered_weight.reindex(excess.index, fill_value=0) / topk,
     })
 
 
@@ -219,7 +219,20 @@ def _experiment_evidence(exp: Experiment | None) -> dict:
         if len(matches) != 1:
             raise ValueError("No unique recorder matches ret.pkl")
         artifacts = matches[0].parent.parent
+        multi_fold_path = artifacts / "multi_fold_summary.json"
+        if multi_fold_path.is_file():
+            try:
+                multi_fold = json.loads(multi_fold_path.read_text(encoding="utf-8"))
+                json.dumps(multi_fold, allow_nan=False)
+                spec = {key: multi_fold[key] for key in ("folds", "seeds")}
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                evidence["multi_fold_unavailable_reason"] = f"{type(exc).__name__}: {exc}"
+            else:
+                evidence["multi_fold"] = multi_fold
+                samples["multi_fold_spec"] = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
         scores = pd.read_pickle(artifacts / "pred.pkl").iloc[:, 0].sort_index()
+        if scores.empty:
+            raise ValueError("Prediction artifact contains no rows")
         if not scores.index.is_unique or "datetime" not in scores.index.names:
             raise ValueError("Prediction index must contain unique stock/date rows")
         scores = scores.replace([np.inf, -np.inf], np.nan)
@@ -262,7 +275,8 @@ def _comparison_evidence(current: Experiment, sota: Experiment | None) -> str:
     left_samples, right_samples = left.get("_samples", {}), right.get("_samples", {})
     aligned = {
         key: left_samples[key] == right_samples[key] if key in left_samples and key in right_samples else None
-        for key in ("benchmark_and_dates", "prediction_index", "labels", "topk")
+        for key in ("benchmark_and_dates", "prediction_index", "labels", "topk", "multi_fold_spec")
+        if key != "multi_fold_spec" or key in left_samples or key in right_samples
     }
     payload = {
         "Current": {k: v for k, v in left.items() if k != "_samples"},

@@ -57,7 +57,9 @@ def process_factor_data(
                 for (index, _), (message, df) in zip(eligible, message_and_df_list, strict=True):
                     task = exp.sub_tasks[index]
                     # Check if factor generation was successful
-                    if df is not None and "datetime" in df.index.names:
+                    if df is not None and not df.index.is_unique:
+                        reason = f"Output contains duplicate index rows. {message}"
+                    elif df is not None and "datetime" in df.index.names:
                         time_diff = df.index.get_level_values("datetime").to_series().diff().dropna().unique()
                         if pd.Timedelta(minutes=1) not in time_diff:
                             try:

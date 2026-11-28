@@ -16,6 +16,7 @@ from rdagent.components.coder.factor_coder.evaluators import FactorSingleFeedbac
 from rdagent.components.coder.factor_coder.factor import FactorFBWorkspace, FactorTask
 from rdagent.core.conf import RD_AGENT_SETTINGS
 from rdagent.core.exception import FactorEmptyError
+from rdagent.scenarios.qlib.developer import factor_runner as factor_runner_module
 from rdagent.scenarios.qlib.developer import feedback as feedback_module
 from rdagent.scenarios.qlib.developer import utils as utils_module
 from rdagent.scenarios.qlib.developer.factor_runner import QlibFactorRunner
@@ -43,6 +44,7 @@ class FactorWorkspace:
 def isolated_execution(monkeypatch, tmp_path):
     monkeypatch.setattr(RD_AGENT_SETTINGS, "workspace_path", tmp_path / "workspaces")
     monkeypatch.setattr(feedback_module.logger, "log_object", Mock())
+    monkeypatch.setattr(factor_runner_module, "_load_alpha158_reference", Mock(return_value=None))
     monkeypatch.setattr(
         utils_module, "multiprocessing_wrapper", lambda jobs, n: [func(*args) for func, args in jobs]
     )
@@ -54,12 +56,12 @@ def make_exp(tmp_path, names, failures=()):
         hypothesis=SimpleNamespace(hypothesis="test hypothesis", concise_justification="test", action="factor"),
     )
     index = pd.MultiIndex.from_product(
-        [pd.to_datetime(["2026-01-05", "2026-01-06"]), ["SH600000", "SH600001"]],
+        [pd.to_datetime(["2026-01-05", "2026-01-06"]), ["SH600000", "SH600001", "SH600002", "SH600003"]],
         names=["datetime", "instrument"],
     )
     exp.sub_workspace_list = [
         FactorWorkspace(
-            None if name in failures else pd.DataFrame({name: [1.0, 3.0, 2.0, 4.0]}, index=index),
+            None if name in failures else pd.DataFrame({name: [1., 2., 3., 4.] * 2}, index=index),
             f"timeout:{name}" if name in failures else "execution succeeded",
             tmp_path / name,
         )
@@ -134,7 +136,8 @@ def test_existing_invalid_output_checks_also_clear_candidate_state(tmp_path, inv
         ws.frame.index = ws.frame.index.set_names(["date", "instrument"])
     else:
         ws.frame.index = pd.MultiIndex.from_product(
-            [pd.date_range("2026-01-05 09:30", periods=2, freq="min"), ["SH600000", "SH600001"]],
+            [pd.date_range("2026-01-05 09:30", periods=2, freq="min"),
+             ws.frame.index.get_level_values("instrument").unique()],
             names=["datetime", "instrument"],
         )
     result = process_factor_data(exp, update_candidate_feedback=True)
@@ -142,6 +145,36 @@ def test_existing_invalid_output_checks_also_clear_candidate_state(tmp_path, inv
     assert exp.sub_tasks[0].factor_implementation is False
     assert not exp.prop_dev_feedback[0]
     assert exp.prop_dev_feedback[0].execution != "debug passed"
+
+
+@pytest.mark.parametrize("with_valid", [False, True])
+def test_runner_rejects_duplicate_rows_before_merging_factors(tmp_path, with_valid):
+    names = ["duplicate", "valid"] if with_valid else ["duplicate"]
+    exp = make_exp(tmp_path, names)
+    duplicate = exp.sub_workspace_list[0]
+    duplicate.frame = pd.concat([duplicate.frame, duplicate.frame.iloc[:1]])
+    baseline = make_exp(tmp_path, [])
+    baseline.result = pd.Series({"IC": 0.01})
+    exp.based_experiments = [baseline]
+    execute = Mock(return_value=(pd.Series({"IC": 0.02}), "ok"))
+    exp.experiment_workspace.execute = execute
+    target = exp.experiment_workspace.workspace_path / "combined_factors_df.parquet"
+    runner = QlibFactorRunner(SimpleNamespace())
+
+    if with_valid:
+        runner.develop(exp)
+        execute.assert_called_once()
+        frame = pd.read_parquet(target)
+        assert frame.index.is_unique and frame.columns.tolist() == [("feature", "valid")]
+    else:
+        with pytest.raises(FactorEmptyError, match="duplicate index rows"):
+            runner.develop(exp)
+        execute.assert_not_called()
+        assert not target.exists()
+
+    assert not exp.sub_tasks[0].factor_implementation
+    assert not exp.prop_dev_feedback[0]
+    assert "duplicate index rows" in exp.prop_dev_feedback[0].execution
 
 
 @pytest.mark.parametrize("value", [np.nan, np.inf])
@@ -182,6 +215,7 @@ def test_failed_factor_can_be_proposed_again_after_partial_acceptance(tmp_path):
 
 def test_partial_result_reaches_feedback_and_survives_reload(tmp_path, monkeypatch):
     exp = make_exp(tmp_path, ["bad0", "ok1", "bad2", "ok3"], ["bad0", "bad2"])
+    exp.sub_workspace_list[3].frame["ok3"] = [1., -1., -1., 1.] * 2
     baseline = make_exp(tmp_path, [])
     baseline.result = pd.Series({"IC": 0.01})
     exp.based_experiments = [baseline]
@@ -218,14 +252,14 @@ def test_partial_result_reaches_feedback_and_survives_reload(tmp_path, monkeypat
     assert [ws.calls for ws in restored.sub_workspace_list] == [1, 2, 1, 2]
 
 
-def test_partial_failure_and_correlation_dedup_keep_states_aligned(tmp_path, monkeypatch):
+def test_partial_failure_and_correlation_dedup_keep_states_aligned(tmp_path):
     baseline = make_exp(tmp_path, [])
     accepted = make_exp(tmp_path, ["old"])
     baseline.result = accepted.result = pd.Series({"IC": 0.01})
     exp = make_exp(tmp_path, ["bad", "duplicate", "novel"], ["bad"])
+    exp.sub_workspace_list[2].frame["novel"] = [1., -1., -1., 1.] * 2
     exp.based_experiments = [baseline, accepted]
     runner = QlibFactorRunner(SimpleNamespace())
-    monkeypatch.setattr(runner, "deduplicate_new_factors", lambda old, new: new[["novel"]])
     exp.experiment_workspace.execute = Mock(return_value=(pd.Series({"IC": 0.02}), "ok"))
     runner.develop(exp)
     frame = pd.read_parquet(exp.experiment_workspace.workspace_path / "combined_factors_df.parquet")
@@ -249,11 +283,12 @@ def test_real_factor_process_failures_reach_the_training_input_and_states(tmp_pa
         if task.factor_name.startswith("bad"):
             code = f"raise RuntimeError('full-sample failure: {task.factor_name}')\n"
         else:
+            values = [1., 2., 3., 4.] if task.factor_name == "ok1" else [1., -1., -1., 1.]
             code = (
                 "import pandas as pd\n"
                 "index = pd.MultiIndex.from_product([pd.to_datetime(['2026-01-05', '2026-01-06']), "
-                "['SH600000', 'SH600001']], names=['datetime', 'instrument'])\n"
-                f"pd.DataFrame({{{task.factor_name!r}: [1.0, 3.0, 2.0, 4.0]}}, index=index)"
+                "['SH600000', 'SH600001', 'SH600002', 'SH600003']], names=['datetime', 'instrument'])\n"
+                f"pd.DataFrame({{{task.factor_name!r}: {values * 2}}}, index=index)"
                 ".to_hdf('result.h5', key='data')\n"
             )
         workspace.inject_files(**{"factor.py": code})
