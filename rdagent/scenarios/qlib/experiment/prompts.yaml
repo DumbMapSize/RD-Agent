@@ -12,7 +12,7 @@ qlib_quant_background: |-
 qlib_factor_background: |-
   The factor is a characteristic or variable used in quant investment that can help explain the returns and risks of a portfolio or a single asset. Factors are used by investors to identify and exploit sources of excess returns, and they are central to many quantitative investment strategies.
   Each number in the factor represents a physics value to an instrument on a day.
-  User will train a model to predict the next several days return based on the factor values of the previous days.
+  User will train a model to predict the 2-trading-session forward return (`Ref($close, -2) / Ref($open, -1) - 1`, from day t+1 open to day t+2 close; cross-sectionally risk-neutralized during training via CSRiskNeutralizeLabel) based on factor values available at day t close.
   The factor is defined in the following parts:
   1. Name: The name of the factor.
   2. Description: The description of the factor.
@@ -96,12 +96,12 @@ qlib_factor_output_format: |-
               SZ000776      0.002459
 
 qlib_factor_simulator: |-
-  The factors will be sent into Qlib to train a model to predict the next several days return based on the factor values of the previous days. 
+  The factors will be sent into Qlib to train a model to predict the 2-trading-session forward return (`Ref($close, -2) / Ref($open, -1) - 1`, from day t+1 open to day t+2 close; cross-sectionally risk-neutralized during training via CSRiskNeutralizeLabel) based on factor values available at day t close.
   Qlib is an AI-oriented quantitative investment platform that aims to realize the potential, empower research, and create value using AI technologies in quantitative investment, from exploring ideas to implementing productions. Qlib supports diverse machine learning modeling paradigms. including supervised learning, market dynamics modeling, and RL.
   User will use Qlib to automatically do the following things:
   1. generate a new factor table based on the factor values.
-  2. train a model like LightGBM, CatBoost, LSTM or simple PyTorch model to predict the next several days return based on the factor values.
-  3. build a portfolio based on the predicted return based on a strategy.
+  2. train a model like LightGBM, CatBoost, LSTM or simple PyTorch model to predict the 2-trading-session forward return (`Ref($close, -2) / Ref($open, -1) - 1`, risk-neutralized during training) based on the factor values.
+  3. build a portfolio using TopkDropoutStrategy (`topk=20`, `n_drop=2`, traded at next-session open with 15 bps round-trip A-share opening auction costs: `open_cost=0.0005`, `close_cost=0.0010`).
   4. evaluate the portfolio's performance including the return, sharpe ratio, max drawdown, and so on.
 
 qlib_factor_rich_style_description : |-
@@ -163,6 +163,8 @@ qlib_factor_experiment_setting: |-
   | Dataset 📊 | Model 🤖    | Factors 🌟       | Data Split  🧮                                   |
   |---------|----------|---------------|-------------------------------------------------|
   | CSI300 | LightGBM (3-seed rank average) or SOTA PyTorch NN (1 seed) | Alpha158 Plus | R3: 3-year rolling train + 1-year validation per fold <br> Test F1: 2022-03-01..2023-08-31 <br> F2: 2023-09-01..2025-02-27 <br> F3: 2025-02-28..2026-09-10 |
+
+  Label & Strategy: 2-trading-session forward return `Ref($close, -2) / Ref($open, -1) - 1` (day t+1 open to day t+2 close; risk-neutralized in training via `CSRiskNeutralizeLabel`, raw label in evaluation); `TopkDropoutStrategy(topk=20, n_drop=2)` executed at next open (`open_cost=0.0005`, `close_cost=0.0010`).
 
 
 qlib_model_background: |-
@@ -229,8 +231,8 @@ qlib_model_simulator: |-
   Qlib is an AI-oriented quantitative investment platform that aims to realize the potential, empower research, and create value using AI technologies in quantitative investment, from exploring ideas to implementing productions. Qlib supports diverse machine learning modeling paradigms, including supervised learning, market dynamics modeling, and reinforcement learning (RL).
   User will use Qlib to automatically perform the following tasks:
   1. Generate a baseline factor table.
-  2. Train the model defined in your class Net to predict the next several days' returns based on the factor values.
-  3. Build a portfolio based on the predicted returns using a specific strategy.
+  2. Train the model defined in your class Net to predict the 2-trading-session forward return (`Ref($close, -2) / Ref($open, -1) - 1`, day t+1 open to day t+2 close; risk-neutralized during training via CSRiskNeutralizeLabel) based on the factor values.
+  3. Build a portfolio using TopkDropoutStrategy (`topk=20`, `n_drop=2`, traded at next-session open with 15 bps round-trip A-share opening auction costs: `open_cost=0.0005`, `close_cost=0.0010`).
   4. Evaluate the portfolio's performance, including metrics such as return, IC, max drawdown, and others.
   5. Iterate on growing the hypothesis to enable model improvements based on performance evaluations and feedback.
 
@@ -259,3 +261,5 @@ qlib_model_experiment_setting: |-
   | Dataset 📊 | Model 🤖    | Factors 🌟       | Data Split  🧮                                   |
   |---------|----------|---------------|-------------------------------------------------|
   | CSI300 | RDAgent-dev PyTorch NN (1 seed), LightGBM baseline (3-seed rank average) | Alpha158 or Alpha158 Plus | R3: 3-year rolling train + 1-year validation per fold <br> Test F1: 2022-03-01..2023-08-31 <br> F2: 2023-09-01..2025-02-27 <br> F3: 2025-02-28..2026-09-10 |
+
+  Label & Strategy: 2-trading-session forward return `Ref($close, -2) / Ref($open, -1) - 1` (day t+1 open to day t+2 close; risk-neutralized in training via `CSRiskNeutralizeLabel`, raw label in evaluation); `TopkDropoutStrategy(topk=20, n_drop=2)` executed at next open (`open_cost=0.0005`, `close_cost=0.0010`).

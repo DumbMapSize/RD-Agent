@@ -122,15 +122,17 @@ def _fold_dataset(dataset_config: dict, raw: pd.DataFrame, fold: dict):
 
 
 def _seeded_model(model_config: dict, seed: int):
+    # Import torch before seeding so one-time import side effects cannot advance RNG state.
+    try:
+        import torch
+    except ImportError:
+        torch = None
+
     random.seed(seed)
     # NumPy requires a nonnegative 32-bit seed.
     numpy_seed = seed % (2**32)
     np.random.seed(numpy_seed)
-    try:
-        import torch
-    except ImportError:
-        pass
-    else:
+    if torch is not None:
         torch_seed = seed % (2**64)
         torch.manual_seed(torch_seed)
         if torch.cuda.is_available():
