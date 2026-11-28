@@ -224,7 +224,7 @@ def _experiment_evidence(exp: Experiment | None) -> dict:
             try:
                 multi_fold = json.loads(multi_fold_path.read_text(encoding="utf-8"))
                 json.dumps(multi_fold, allow_nan=False)
-                spec = {key: multi_fold[key] for key in ("folds", "seeds")}
+                spec = {"folds": multi_fold["folds"]}
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 evidence["multi_fold_unavailable_reason"] = f"{type(exc).__name__}: {exc}"
             else:

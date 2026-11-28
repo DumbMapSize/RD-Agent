@@ -95,6 +95,39 @@ def test_extract_training_log_summary_keeps_fold_markers_in_fit_order() -> None:
     assert _extract_training_log_summary(qlib_log).splitlines() == expected
 
 
+def test_extract_training_log_summary_keeps_qlib_fold_markers_in_fit_order() -> None:
+    prefix = "[16902:MainThread](2026-08-22 17:29:20,495) INFO - qlib."
+    fold_prefix = f"{prefix}multi_fold_eval - [multi_fold_eval.py:254] - "
+    training_prefix = f"{prefix}GeneralPTNN - [rdagent_general_ptnn.py:610] - "
+    epoch = "Epoch0: train_loss=0.001; valid_loss=0.002; lr=0.00015"
+    checkpoint = "best checkpoint: metric=loss; direction=minimize; value=0.002; epoch=0"
+    expected, lines = [], []
+    for fold, seed in (("first", 42), ("first", 123), ("second", 42)):
+        marker = f"Multi-fold run: fold={fold}; seed={seed}"
+        expected.extend((marker, epoch, checkpoint))
+        lines.extend((fold_prefix + marker, training_prefix + epoch, training_prefix + checkpoint))
+
+    assert _extract_training_log_summary("\n".join(lines)).splitlines() == expected
+
+
+def test_extract_training_log_summary_rejects_invalid_qlib_fold_marker_sources_and_messages() -> None:
+    prefix = "[16902:MainThread](2026-08-22 17:29:20,495) INFO - qlib."
+    marker = "Multi-fold run: fold=first; seed=42"
+    fold_prefix = f"{prefix}multi_fold_eval - [multi_fold_eval.py:254] - "
+    qlib_log = "\n".join(
+        [
+            f"{prefix}Initialization - [multi_fold_eval.py:254] - {marker}",
+            f"{prefix}multi_fold_eval - [rdagent_general_ptnn.py:254] - {marker}",
+            f"{prefix}GeneralPTNN - [rdagent_general_ptnn.py:254] - {marker}",
+            fold_prefix + "Multi-fold run: fold=first; seed=abc",
+            fold_prefix + "Epoch0: train_loss=0.001; valid_loss=0.002; lr=0.00015",
+            fold_prefix + "best checkpoint: metric=loss; direction=minimize; value=0.002; epoch=0",
+        ]
+    )
+
+    assert _extract_training_log_summary(qlib_log) == ""
+
+
 def test_extract_training_log_summary_rejects_mismatched_structured_checkpoint_metrics() -> None:
     qlib_log = (
         "Epoch0: train_loss=0.001200; valid_loss=0.001300; "

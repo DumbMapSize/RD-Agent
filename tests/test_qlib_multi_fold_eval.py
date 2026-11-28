@@ -4,6 +4,7 @@ import re
 from copy import deepcopy
 from datetime import date
 from pathlib import Path
+from shutil import copytree
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -191,7 +192,12 @@ def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seed
     class TestModel:
         def fit(self, dataset):
             fold = next(fold["name"] for fold in FOLDS if fold["test"] == dataset.segments["test"])
-            assert f"Multi-fold run: fold={fold}; seed={self.seed}" in capsys.readouterr().out.splitlines()
+            marker = f"Multi-fold run: fold={fold}; seed={self.seed}"
+            assert re.search(
+                rf" INFO - qlib\.multi_fold_eval - \[multi_fold_eval\.py:\d+\] - {re.escape(marker)}$",
+                capsys.readouterr().err,
+                re.MULTILINE,
+            )
             raw_index = dataset.handler.fetch(data_key=DataHandlerLP.DK_R).index
             assert raw_index.get_level_values("datetime").min() == dates[0]
             assert raw_index.get_level_values("datetime").max() == pd.Timestamp(dataset.segments["test"][1])
@@ -342,16 +348,36 @@ def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seed
 
     report.to_pickle(tmp_path / "ret.pkl")
     exp = SimpleNamespace(experiment_workspace=SimpleNamespace(workspace_path=tmp_path))
-    assert _experiment_evidence(exp)["multi_fold"] == summary
-    aligned = json.loads(_comparison_evidence(exp, exp).splitlines()[-1])["Aligned_samples"]
-    assert aligned["multi_fold_spec"] is True
-    digest = _experiment_evidence(exp)["_samples"]["multi_fold_spec"]
-    summary["overall"]["rank_ic"] = 0
-    path.write_text(json.dumps(summary))
+    baseline_path = tmp_path / "baseline"
+    copytree(artifacts, baseline_path / artifacts.relative_to(tmp_path))
+    report.to_pickle(baseline_path / "ret.pkl")
+    baseline = SimpleNamespace(experiment_workspace=SimpleNamespace(workspace_path=baseline_path))
+    evidence = _experiment_evidence(exp)
+    assert evidence["multi_fold"] == summary
+    digest = evidence["_samples"]["multi_fold_spec"]
+    path.write_text(json.dumps({**summary, "overall": {**summary["overall"], "rank_ic": 0}}))
     assert _experiment_evidence(exp)["_samples"]["multi_fold_spec"] == digest
-    summary["seeds"] = [52]
+
+    changed_seeds = [42] if len(seeds) > 1 else [42, 123, 2024]
+    path.write_text(json.dumps({**summary, "seeds": changed_seeds}))
+    assert _experiment_evidence(exp)["_samples"]["multi_fold_spec"] == digest
+    comparison = json.loads(_comparison_evidence(exp, baseline).splitlines()[-1])
+    assert comparison["Current"]["multi_fold"]["seeds"] == changed_seeds
+    assert comparison["SOTA"]["multi_fold"]["seeds"] == seeds
+    assert comparison["Aligned_samples"]["multi_fold_spec"] is True
+
+    summary["folds"][0]["train"][0] = "2026-01-02"
     path.write_text(json.dumps(summary))
     assert _experiment_evidence(exp)["_samples"]["multi_fold_spec"] != digest
+    comparison = json.loads(_comparison_evidence(exp, baseline).splitlines()[-1])
+    assert comparison["Aligned_samples"]["multi_fold_spec"] is False
+
+    del summary["folds"]
+    path.write_text(json.dumps(summary))
+    evidence = _experiment_evidence(exp)
+    assert "multi_fold_unavailable_reason" in evidence
+    assert "multi_fold_spec" not in evidence["_samples"]
+
     path.unlink()
     assert "multi_fold" not in _experiment_evidence(exp)
     assert "multi_fold_spec" not in json.loads(_comparison_evidence(exp, exp).splitlines()[-1])["Aligned_samples"]

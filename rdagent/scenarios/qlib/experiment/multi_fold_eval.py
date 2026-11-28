@@ -21,6 +21,7 @@ from qlib.contrib.evaluate import risk_analysis
 from qlib.data import D
 from qlib.data.dataset.handler import DataHandlerLP
 from qlib.data.dataset.loader import DataLoader
+from qlib.log import get_module_logger
 from qlib.model.trainer import _log_task_info
 from qlib.utils import auto_filter_kwargs, get_callable_kwargs, init_instance_by_config
 from qlib.workflow import R
@@ -233,6 +234,7 @@ def evaluate(config_path: str):
     sys_config(config, config_path)
     folds, seeds = _parse_multi_fold(config.get("multi_fold"))
     _init_qlib(config)
+    logger = get_module_logger("multi_fold_eval")
 
     task = config["task"]
     dataset_config = task["dataset"]
@@ -250,7 +252,8 @@ def evaluate(config_path: str):
             seed_scores = []
             for seed in seeds:
                 model = _seeded_model(task["model"], seed)
-                print(f"Multi-fold run: fold={fold['name']}; seed={seed}", flush=True)
+                # Use QLib's logging stream to keep the marker ordered with training output.
+                logger.info(f"Multi-fold run: fold={fold['name']}; seed={seed}")
                 if "reweighter" in task:
                     auto_filter_kwargs(model.fit)(dataset, reweighter=task["reweighter"])
                 else:

@@ -17,8 +17,8 @@ from rdagent.utils.env import QlibCondaConf, QlibCondaEnv, QTDockerEnv
 _TRAINING_METRIC_VALUE_PATTERN = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _CHECKPOINT_METRIC_PATTERN = r"(?:loss|ic|rank_ic|icir|topk_precision@\d+)"
 _TRAINING_SCORE_PATTERN = rf"(?:{_TRAINING_METRIC_VALUE_PATTERN}|unavailable)"
+_MULTI_FOLD_RUN_PATTERN = re.compile(r"^Multi-fold run: fold=.+; seed=-?\d+$")
 _TRAINING_LOG_SUMMARY_PATTERNS = (
-    re.compile(r"^Multi-fold run: fold=.+; seed=-?\d+$"),
     re.compile(
         rf"^RD-Agent training context \(authoritative\): optimizer=(?:adam|adamw|sgd); "
         rf"loss=(?:mse|mae|huber|pairwise|listnet|tail_listnet|ordinal); batch_mode=(?:sample|date); "
@@ -47,9 +47,13 @@ _TRAINING_LOG_SUMMARY_PATTERNS = (
     ),
     re.compile(rf"^best score: {_TRAINING_METRIC_VALUE_PATTERN} @ \d+ epoch$"),
 )
+_QLIB_INFO_LOG_PREFIX = r"^\[\d+:[^\]]+\]\(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}\) INFO - "
 _QLIB_GENERAL_PTNN_LOG_PREFIX_RE = re.compile(
-    r"^\[\d+:[^\]]+\]\(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}\) "
-    r"INFO - qlib\.GeneralPTNN - \[(?:pytorch_general_nn|rdagent_general_ptnn)\.py:\d+\] - (?P<message>.*)$"
+    _QLIB_INFO_LOG_PREFIX
+    + r"qlib\.GeneralPTNN - \[(?:pytorch_general_nn|rdagent_general_ptnn)\.py:\d+\] - (?P<message>.*)$"
+)
+_QLIB_MULTI_FOLD_LOG_PREFIX_RE = re.compile(
+    _QLIB_INFO_LOG_PREFIX + r"qlib\.multi_fold_eval - \[multi_fold_eval\.py:\d+\] - (?P<message>.*)$"
 )
 
 
@@ -57,6 +61,11 @@ def _extract_training_log_summary(execute_qlib_log: str) -> str:
     matches = []
     for raw_line in execute_qlib_log.splitlines():
         line = raw_line.strip()
+        fold_match = _QLIB_MULTI_FOLD_LOG_PREFIX_RE.fullmatch(line)
+        marker = fold_match.group("message").strip() if fold_match else line
+        if _MULTI_FOLD_RUN_PATTERN.fullmatch(marker):
+            matches.append(marker)
+            continue
         qlib_match = _QLIB_GENERAL_PTNN_LOG_PREFIX_RE.fullmatch(line)
         candidate = qlib_match.group("message").strip() if qlib_match else line
         if any(pattern.fullmatch(candidate) for pattern in _TRAINING_LOG_SUMMARY_PATTERNS):
