@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 from rdagent.app.qlib_rd_loop.conf import QUANT_PROP_SETTING
@@ -44,6 +45,76 @@ def make_feedback(decision=False):
         new_hypothesis="next-marker",
         reason="feedback-reason-marker",
     )
+
+
+def assert_trial_order(history, *markers):
+    trials = history.split("# Trial ")[1:]
+    assert len(trials) == len(markers)
+    for index, (trial, marker) in enumerate(zip(trials, markers, strict=True), start=1):
+        assert trial.startswith(f"{index}:")
+        assert marker in trial
+
+
+@pytest.mark.parametrize(
+    "template_name",
+    [
+        "hypothesis_and_feedback",
+        "quant_hypothesis_and_feedback",
+        "last_hypothesis_and_feedback",
+        "sota_hypothesis_and_feedback",
+    ],
+)
+@pytest.mark.parametrize(
+    "reported_metrics",
+    [
+        pytest.param(
+            (
+                "Rank IC",
+                "1day.excess_return_with_cost.annualized_return",
+                "1day.excess_return_with_cost.information_ratio",
+                "1day.excess_return_with_cost.max_drawdown",
+            ),
+            id="complete",
+        ),
+        pytest.param(("Rank IC", "1day.excess_return_with_cost.max_drawdown"), id="partial"),
+        pytest.param((), id="legacy-only"),
+    ],
+)
+def test_history_templates_render_available_backtest_metrics_in_order(template_name, reported_metrics):
+    values = {
+        "Rank IC": 0.03,
+        "1day.excess_return_with_cost.annualized_return": 0.17,
+        "1day.excess_return_with_cost.information_ratio": 1.05,
+        "1day.excess_return_with_cost.max_drawdown": -0.19,
+    }
+    result = pd.Series(
+        {
+            **{name: values[name] for name in reversed(reported_metrics)},
+            "IC": 0.05,
+            "1day.excess_return_without_cost.annualized_return": 0.22,
+            "1day.excess_return_without_cost.information_ratio": 1.30,
+            "1day.excess_return_without_cost.max_drawdown": -0.16,
+        }
+    )
+    experiment = SimpleNamespace(
+        hypothesis=DummyHypothesis("model", "hypothesis-marker", "reason-marker"),
+        sub_tasks=[],
+        result=result,
+        stdout="training-log-marker",
+    )
+    feedback = make_feedback()
+    trace = Trace(DummyQuantScenario())
+    trace.hist = [(experiment, feedback)]
+
+    rendered = T(f"scenarios.qlib.prompts:{template_name}").r(trace=trace, experiment=experiment, feedback=feedback)
+
+    assert "observation-marker" in rendered
+    assert "without_cost" not in rendered
+    if reported_metrics:
+        expected = pd.Series({name: values[name] for name in reported_metrics})
+        assert f"Backtest Result: {expected}\n" in rendered
+    else:
+        assert "Backtest Result:" not in rendered
 
 
 def test_factor_history_keeps_reason_and_formula_without_repeated_hypothesis():
@@ -174,6 +245,29 @@ def test_quant_experiment_generation_uses_research_history():
     assert "weight_decay" in model_context["experiment_output_format"]
 
 
+@pytest.mark.parametrize(
+    ("converter", "action", "expected_trials"),
+    [
+        (QlibFactorHypothesis2Experiment, "factor", ("older-marker", "newer-marker", "latest-marker")),
+        (QlibModelHypothesis2Experiment, "model", ("older-marker", "newer-marker")),
+    ],
+)
+def test_quant_experiment_generation_numbers_trials_chronologically(converter, action, expected_trials):
+    trace = Trace(DummyQuantScenario())
+    for marker in ("older-marker", "newer-marker", "latest-marker"):
+        experiment = SimpleNamespace(
+            hypothesis=DummyHypothesis(action, marker, "reason-marker"),
+            sub_tasks=[],
+            result=None,
+            stdout="training-log-marker",
+        )
+        trace.hist.append((experiment, make_feedback()))
+
+    context, _ = converter().prepare_context(DummyHypothesis(action, "proposed-hypothesis", "reason-marker"), trace)
+
+    assert_trial_order(context["hypothesis_and_feedback"], *expected_trials)
+
+
 def test_quant_hypothesis_generation_uses_research_history(monkeypatch):
     monkeypatch.setattr(QUANT_PROP_SETTING, "action_selection", "random")
     monkeypatch.setattr("rdagent.scenarios.qlib.proposal.quant_proposal.random.choice", lambda _: "model")
@@ -210,7 +304,7 @@ def test_quant_hypothesis_generation_uses_research_history(monkeypatch):
     assert "Without matched controls, do not claim causal attribution" in context["hypothesis_specification"]
 
 
-def test_quant_hypothesis_generation_keeps_action_split(monkeypatch):
+def test_quant_hypothesis_generation_orders_action_specific_history(monkeypatch):
     monkeypatch.setattr(QUANT_PROP_SETTING, "action_selection", "random")
     monkeypatch.setattr("rdagent.scenarios.qlib.proposal.quant_proposal.random.choice", lambda _: "factor")
     scenario = DummyQuantScenario()
@@ -237,27 +331,45 @@ def test_quant_hypothesis_generation_keeps_action_split(monkeypatch):
 
     trace = QuantTrace(scenario)
     trace.hist = [
-        (make_experiment("factor", "factor-history-marker"), make_feedback(True)),
-        (make_experiment("model", "old-accepted-model-marker"), make_feedback(True)),
-        (make_experiment("model", "new-rejected-model-marker"), make_feedback(False)),
+        (make_experiment("factor", "older-accepted-factor-marker"), make_feedback(True)),
+        (make_experiment("model", "older-accepted-model-marker"), make_feedback(True)),
+        (make_experiment("factor", "rejected-factor-marker"), make_feedback(False)),
+        (make_experiment("factor", "newer-accepted-factor-marker"), make_feedback(True)),
+        (make_experiment("model", "newer-accepted-model-marker"), make_feedback(True)),
+        (make_experiment("factor", "latest-factor-marker"), make_feedback(False)),
+        (make_experiment("model", "latest-model-marker"), make_feedback(False)),
     ]
 
     context, _ = QlibQuantHypothesisGen(scenario).prepare_context(trace)
     factor_history = context["hypothesis_and_feedback"]
 
-    assert "factor-history-marker" not in factor_history
-    assert "factor-history-marker" in context["last_hypothesis_and_feedback"]
-    assert "old-accepted-model-marker" in factor_history
-    assert "new-rejected-model-marker" not in factor_history
+    assert_trial_order(
+        factor_history,
+        "older-accepted-factor-marker",
+        "rejected-factor-marker",
+        "newer-accepted-factor-marker",
+        "newer-accepted-model-marker",
+    )
+    assert "older-accepted-model-marker" not in factor_history
+    assert "latest-model-marker" not in factor_history
+    assert "latest-factor-marker" not in factor_history
+    assert "latest-factor-marker" in context["last_hypothesis_and_feedback"]
 
     monkeypatch.setattr("rdagent.scenarios.qlib.proposal.quant_proposal.random.choice", lambda _: "model")
     context, _ = QlibQuantHypothesisGen(scenario).prepare_context(trace)
     model_history = context["hypothesis_and_feedback"]
 
-    assert "factor-history-marker" in model_history
-    assert "old-accepted-model-marker" in model_history
-    assert "new-rejected-model-marker" not in model_history
-    assert "new-rejected-model-marker" in context["last_hypothesis_and_feedback"]
+    assert_trial_order(
+        model_history,
+        "older-accepted-factor-marker",
+        "older-accepted-model-marker",
+        "newer-accepted-factor-marker",
+        "newer-accepted-model-marker",
+    )
+    assert "rejected-factor-marker" not in model_history
+    assert "latest-factor-marker" not in model_history
+    assert "latest-model-marker" not in model_history
+    assert "latest-model-marker" in context["last_hypothesis_and_feedback"]
 
 
 def test_non_quant_experiment_generation_keeps_original_history():

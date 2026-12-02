@@ -170,19 +170,12 @@ class QlibQuantHypothesisGen(FactorAndModelHypothesisGen):
                         model_inserted = True
             elif action == "model":
                 # all model experiments and all SOTA factor experiments
-                factor_inserted = False
                 for i in range(len(trace.hist) - 1, -1, -1):  # Reverse iteration
                     if trace.hist[i][0].hypothesis.action == "model":
                         specific_trace.hist.insert(0, trace.hist[i])
-                    elif (
-                        trace.hist[i][0].hypothesis.action == "factor"
-                        and trace.hist[i][1].decision is True
-                        and factor_inserted == False
-                    ):
+                    elif trace.hist[i][0].hypothesis.action == "factor" and trace.hist[i][1].decision is True:
                         specific_trace.hist.insert(0, trace.hist[i])
-                        factor_inserted = True
             if len(specific_trace.hist) > 0:
-                specific_trace.hist.reverse()
                 hypothesis_and_feedback = T("scenarios.qlib.prompts:quant_hypothesis_and_feedback").r(
                     trace=specific_trace,
                     detailed_experiment=last_experiment,

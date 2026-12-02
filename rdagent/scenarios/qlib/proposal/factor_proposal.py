@@ -75,7 +75,6 @@ class QlibFactorHypothesis2Experiment(FactorHypothesis2Experiment):
                 if not hasattr(trace.hist[i][0].hypothesis, "action") or trace.hist[i][0].hypothesis.action == "factor":
                     specific_trace.hist.insert(0, trace.hist[i])
             if len(specific_trace.hist) > 0:
-                specific_trace.hist.reverse()
                 hypothesis_and_feedback = T(
                     "scenarios.qlib.prompts:quant_hypothesis_and_feedback"
                     if isinstance(trace.scen, QlibQuantScenario)
