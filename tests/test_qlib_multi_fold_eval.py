@@ -47,6 +47,8 @@ def test_templates_use_fixed_schedule(path):
     folds, seeds = multi._parse_multi_fold(config["multi_fold"])
     assert [(f["name"], f["train"], f["valid"], f["test"]) for f in folds] == R3
     assert seeds == ([42, 123, 2024] if config["task"]["model"]["class"] == "LGBModel" else [42])
+    if config["task"]["model"]["class"] == "LGBModel":
+        assert config["task"]["model"]["kwargs"]["deterministic"] is True
     assert config["multi_fold"]["blend"] == "rank_avg"
     assert config["port_analysis_config"]["backtest"]["start_time"] == date(2022, 3, 2)
     assert config["port_analysis_config"]["backtest"]["end_time"] == date(2026, 9, 11)
@@ -156,10 +158,14 @@ def test_fold_summary_marks_portfolio_metrics_unavailable_when_report_dates_are_
         assert first[key] is None and second[key] is not None
 
 
-@pytest.mark.parametrize(("dataset_type", "seeds", "invalid_seed"), [
-    ("DatasetH", [42, 123], None), ("TSDatasetH", [42], None), ("DatasetH", [42, 123], 123),
+@pytest.mark.parametrize(("dataset_type", "seeds", "invalid_seed", "invalid_mode"), [
+    ("DatasetH", [42, 123], None, None),
+    ("TSDatasetH", [42], None, None),
+    ("DatasetH", [42, 123], 123, "all_nan"),
+    ("DatasetH", [42, 123], 123, "pos_inf"),
+    ("DatasetH", [42, 123], 123, "neg_inf"),
 ])
-def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seeds, invalid_seed):
+def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seeds, invalid_seed, invalid_mode):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
     monkeypatch.setenv("_QLIB_RDAGENT_EXECUTION_ID", "synthetic-evaluation")
@@ -211,10 +217,12 @@ def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seed
 
         def predict(self, dataset):
             labels = record_temp.SignalRecord.generate_label(dataset)
-            if self.seed == invalid_seed:
+            if self.seed == invalid_seed and invalid_mode == "all_nan":
                 return pd.Series(np.nan, index=labels.index)
             values = [10., 40., 20., 30.] if self.seed == 42 else [20., 20., 30., 40.]
             scores = pd.Series(np.tile(values, len(labels) // 4), index=labels.index)
+            if self.seed == invalid_seed and invalid_mode in {"pos_inf", "neg_inf"}:
+                scores.iloc[0] = np.inf if invalid_mode == "pos_inf" else -np.inf
             return scores.iloc[::-1]
 
     class LGBModel(TestModel):
@@ -281,7 +289,12 @@ def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seed
     config_path.write_text(yaml.safe_dump(config).replace("JINJA_DATASET", "{{ dataset_class }}"))
     monkeypatch.setattr(multi, "sys_config", Mock(wraps=multi.sys_config))
     if invalid_seed is not None:
-        with pytest.raises(ValueError, match=f"Fold first seed {invalid_seed} produced no finite predictions"):
+        expected_error = (
+            f"Fold first seed {invalid_seed} produced no finite predictions"
+            if invalid_mode == "all_nan"
+            else f"Fold first seed {invalid_seed} produced infinite predictions"
+        )
+        with pytest.raises(ValueError, match=expected_error):
             multi.evaluate(str(config_path))
         backtest.assert_not_called()
         assert not list((tmp_path / "mlruns").rglob("pred.pkl"))
@@ -296,7 +309,7 @@ def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seed
     for seed in seeds * len(FOLDS):
         kwargs = {"n_estimators": 10, "seed": seed}
         if dataset_type == "DatasetH":
-            kwargs.update(feature_fraction_seed=seed, bagging_seed=seed, data_random_seed=seed, deterministic=True)
+            kwargs.update(feature_fraction_seed=seed, bagging_seed=seed, data_random_seed=seed)
         expected_kwargs.append(kwargs)
     assert models == expected_kwargs
     assert calls[:len(seeds)] == calls[len(seeds):]

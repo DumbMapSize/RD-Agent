@@ -140,7 +140,7 @@ def _seeded_model(model_config: dict, seed: int):
 
     model_type, kwargs = get_callable_kwargs(deepcopy(model_config))
     if model_type.__name__ == "LGBModel":
-        kwargs.update(seed=seed, feature_fraction_seed=seed, bagging_seed=seed, data_random_seed=seed, deterministic=True)
+        kwargs.update(seed=seed, feature_fraction_seed=seed, bagging_seed=seed, data_random_seed=seed)
     elif "seed" in inspect.signature(model_type).parameters:
         kwargs["seed"] = numpy_seed
     return model_type(**kwargs)
@@ -262,7 +262,8 @@ def evaluate(config_path: str):
                     model.fit(dataset)
                 # QLib models use the test segment by default. GeneralPTNN has no segment keyword.
                 prediction = _ordered_panel(_single_column(model.predict(dataset), "score"))
-                prediction = prediction.replace([np.inf, -np.inf], np.nan)
+                if np.isinf(prediction.to_numpy(dtype=float, na_value=np.nan)).any():
+                    raise ValueError(f"Fold {fold['name']} seed {seed} produced infinite predictions")
                 if not prediction.notna().any():
                     raise ValueError(f"Fold {fold['name']} seed {seed} produced no finite predictions")
                 seed_scores.append(prediction)
