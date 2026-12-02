@@ -93,6 +93,8 @@ class CoSTEER(Developer[Experiment]):
         # init intermediate items
         max_seconds = self.get_develop_max_seconds()
         evo_exp = EvolvingItem.from_experiment(exp)
+        if hasattr(self.rag, "current_generated_trace_count"):
+            self.rag.current_generated_trace_count = 0
 
         self.evolve_agent = RAGEvoAgent[EvolvingItem](
             max_loop=self.max_loop,
