@@ -743,7 +743,6 @@ class GeneralPTNN(QlibGeneralPTNN):
         train_loader, _ = self.build_data_loader(train_data, train_weights, train=True)
         valid_loader, _ = self.build_data_loader(valid_data, valid_weights, train=False)
 
-        save_path = get_or_create_path(save_path)
         evals_result["train"] = []
         evals_result["valid"] = []
         best_score = float("inf") if self.checkpoint_metric == "loss" else float("-inf")
@@ -809,7 +808,8 @@ class GeneralPTNN(QlibGeneralPTNN):
             best_epoch,
         )
         self.dnn_model.load_state_dict(best_param)
-        torch.save(best_param, save_path)
+        if save_path:
+            torch.save(best_param, get_or_create_path(save_path))
         self.fitted = True
         if self.use_gpu:
             torch.cuda.empty_cache()

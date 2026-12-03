@@ -985,6 +985,25 @@ def test_default_sample_fit_keeps_partial_validation_batch(tmp_path) -> None:
     assert save_path.exists()
 
 
+@pytest.mark.parametrize("save_checkpoint", [False, True])
+def test_fit_writes_weights_only_to_an_explicit_path(monkeypatch, tmp_path, save_checkpoint) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    trainer = _trainer(batch_size=8, n_epochs=1, scheduler="none")
+    dataset = FrameDataset()
+    checkpoint = tmp_path / "checkpoints" / "best.pt"
+    fit_kwargs = {"save_path": checkpoint} if save_checkpoint else {}
+
+    trainer.fit(dataset, **fit_kwargs)
+
+    assert np.isfinite(trainer.predict(dataset)).all()
+    assert not (tmp_path / "tmp").exists()
+    assert checkpoint.is_file() == save_checkpoint
+    if save_checkpoint:
+        saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        for name, value in trainer.dnn_model.state_dict().items():
+            torch.testing.assert_close(saved[name], value)
+
+
 def test_default_sample_fit_rejects_empty_training_loader(tmp_path) -> None:
     trainer = _trainer(batch_size=32, n_epochs=1, early_stop=1, scheduler="none")
     save_path = tmp_path / "empty-training-checkpoint.pt"
