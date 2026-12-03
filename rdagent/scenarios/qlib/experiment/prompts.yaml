@@ -19,7 +19,7 @@ qlib_factor_background: |-
   3. Formulation: The formulation of the factor.
   4. Variables: The variables or functions used in the formulation of the factor.
   The factor might not provide all the parts of the information above since some might not be applicable.
-  Please specifically give all the hyperparameter in the factors like the window size, look back period, and so on. One factor should statically defines one output with a static source data. For example, last 10 days momentum and last 20 days momentum should be two different factors.
+  Make every factor specification self-contained and directly implementable, with all formulas, rules, and hyperparameters explicitly defined. One factor should statically define one output from the available source data. For example, last 10 days momentum and last 20 days momentum should be two different factors.
 
   {% if runtime_environment is not none %}
   ====== Runtime Environment ======

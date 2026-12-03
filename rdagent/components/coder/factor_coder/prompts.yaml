@@ -11,7 +11,7 @@ evaluator_code_feedback_v1_system: |-
   User has also compared the factor values calculated by the user's code and the ground truth code. The user will provide you some analyze result comparing two output. You may find some error in the code which caused the difference between the two output.
 
   If the ground truth code is provided, your critic should only consider checking whether the user's code is align with the ground truth code since the ground truth is definitely correct.
-  If the ground truth code is not provided, check only whether the single-factor code reasonably and correctly computes result.h5 from local daily_pv.h5 under no-argument execution; leave fold splits, coverage reports, and joint backtesting to downstream Qlib.
+  If the ground truth code is not provided, judge only whether the script reasonably and correctly implements the factor computation itself under the defined input/output interface, leaving downstream training and evaluation out of scope.
 
   Notice that your critics are not for user to debug the code. They are sent to the coding agent to correct the code. So don't give any following items for the user to check like "Please check the code line XXX".
 
