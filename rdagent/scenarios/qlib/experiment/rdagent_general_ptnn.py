@@ -815,8 +815,43 @@ class GeneralPTNN(QlibGeneralPTNN):
             torch.cuda.empty_cache()
 
     def predict(self, dataset, batch_size=None, n_jobs=None):
-        prepared_data = None
-        if not callable(getattr(getattr(dataset, "handler", None), "get_cols", None)):
-            prepared_data = dataset.prepare("test", col_set=["feature", "label"], data_key=DataHandlerLP.DK_I)
-        self._bind_feature_schema(dataset, data_key=DataHandlerLP.DK_I, prepared_data=prepared_data)
-        return super().predict(dataset, batch_size=batch_size, n_jobs=n_jobs)
+        if self.batch_mode != "date":
+            prepared_data = None
+            if not callable(getattr(getattr(dataset, "handler", None), "get_cols", None)):
+                prepared_data = dataset.prepare("test", col_set=["feature", "label"], data_key=DataHandlerLP.DK_I)
+            self._bind_feature_schema(dataset, data_key=DataHandlerLP.DK_I, prepared_data=prepared_data)
+            return super().predict(dataset, batch_size=batch_size, n_jobs=n_jobs)
+
+        if not self.fitted:
+            raise ValueError("model is not fitted yet!")
+
+        dl_test = dataset.prepare("test", col_set=["feature", "label"], data_key=DataHandlerLP.DK_I)
+        self._bind_feature_schema(dataset, data_key=DataHandlerLP.DK_I, prepared_data=dl_test)
+        if isinstance(dl_test, pd.DataFrame):
+            values = dl_test.values
+        else:
+            dl_test.config(fillna_type="ffill+bfill")
+            values = dl_test
+        index = self._prepared_index(dl_test)
+        self.logger.info(f"Test samples: {len(index)}")
+        if len(index) == 0:
+            return pd.Series(dtype=float, index=index)
+
+        sampler = _DateBatchSampler(index, shuffle=False)
+        test_loader = DataLoader(
+            values,
+            batch_sampler=sampler,
+            num_workers=self.n_jobs if n_jobs is None else n_jobs,
+        )
+        self.dnn_model.eval()
+        predictions = []
+        with torch.no_grad():
+            for data in test_loader:
+                feature, _ = self._get_fl(data)
+                prediction = self.dnn_model(feature.to(self.device).float())
+                predictions.append(prediction.cpu().numpy())
+
+        combined = np.concatenate(predictions).ravel()
+        aligned = np.empty_like(combined)
+        aligned[sampler.ordered_positions()] = combined
+        return pd.Series(aligned, index=index)

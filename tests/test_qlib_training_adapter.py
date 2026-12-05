@@ -9,7 +9,9 @@ import pytest
 import torch
 import yaml
 from qlib.contrib.model.pytorch_general_nn import GeneralPTNN as QlibGeneralPTNN
+from qlib.data.dataset import DatasetH, TSDatasetH
 from qlib.data.dataset.handler import DataHandlerLP
+from qlib.data.dataset.loader import StaticDataLoader
 from qlib.data.dataset.weight import Reweighter
 from qlib.utils import init_instance_by_config
 from qlib.workflow.cli import render_template
@@ -100,6 +102,22 @@ class CountingEvalModel(TabularModel):
     def forward(self, features):
         self.forward_calls += 1
         return super().forward(features)
+
+
+class CrossSectionalModel(nn.Module):
+    required_feature_names = ("f0",)
+
+    def __init__(self, num_features: int):
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(1))
+        self.batch_dates = []
+
+    def forward(self, features):
+        if features.ndim == 3:
+            features = features[:, -1, :]
+        self.batch_dates.append(features[:, 1].tolist())
+        values = features[:, self.feature_index["f0"]].unsqueeze(1)
+        return self.scale * (values - values.mean()) / values.std(unbiased=False)
 
 
 class SchemaAwareTabularModel(nn.Module):
@@ -696,6 +714,100 @@ def test_date_loader_groups_time_series_samples_without_changing_windows() -> No
     assert [data.shape for data, _weight in batches] == [(2, 4, 4), (2, 4, 4)]
     assert prepared.fillna_type == "ffill+bfill"
     assert ordered_index.tolist() == [prepared.index[0], prepared.index[2], prepared.index[1], prepared.index[3]]
+
+
+@pytest.mark.parametrize("date_count", [1, 2])
+@pytest.mark.parametrize(
+    "dataset_cls, loss",
+    [
+        pytest.param(DatasetH, "mse", id="tabular-mse"),
+        pytest.param(DatasetH, "ordinal", id="tabular-ordinal"),
+        pytest.param(TSDatasetH, "ordinal", id="time-series-ordinal"),
+    ],
+)
+def test_date_predict_uses_complete_cross_sections(monkeypatch, date_count, dataset_cls, loss) -> None:
+    frame = FrameDataset().frames["test"]
+    dates = frame.index.get_level_values("datetime").unique()
+    date_ids = frame.index.get_level_values("datetime").map(dates.get_loc).to_numpy()
+    frame[("feature", "f0")] = frame[("feature", "f0")] * (date_ids + 1) + 10 * date_ids
+    frame[("feature", "f1")] = date_ids
+    dataset = dataset_cls(
+        handler=DataHandlerLP(
+            data_loader=StaticDataLoader(config=frame),
+            infer_processors=[],
+            learn_processors=[],
+        ),
+        segments={"test": (dates[1], dates[date_count])},
+        **({"step_len": 4} if dataset_cls is TSDatasetH else {}),
+    )
+    prepare = dataset.prepare
+    prepared = []
+
+    def record_prepare(segment, **kwargs):
+        assert segment == "test"
+        assert kwargs == {"col_set": ["feature", "label"], "data_key": DataHandlerLP.DK_I}
+        data = prepare(segment, **kwargs)
+        if isinstance(data, pd.DataFrame):
+            data = data.sort_index(level="instrument")
+        prepared.append(data)
+        return data
+
+    monkeypatch.setattr(dataset, "prepare", record_prepare)
+    trainer = _trainer(CrossSectionalModel, loss=loss, batch_mode="date", train_drop_last=False, batch_size=2)
+    trainer.fitted = True
+
+    prediction = trainer.predict(dataset, batch_size=1, n_jobs=0)
+
+    assert len(prepared) == 1
+    data = prepared[0]
+    if isinstance(data, pd.DataFrame):
+        index = data.index
+    else:
+        assert data.fillna_type == "ffill+bfill"
+        index = data.get_index()
+    pd.testing.assert_index_equal(prediction.index, index)
+    if date_count == 2:
+        assert not index.get_level_values("datetime").is_monotonic_increasing
+    model = trainer.dnn_model.base_model if loss == "ordinal" else trainer.dnn_model
+    assert model.batch_dates == [[float(date_id)] * 4 for date_id in range(1, date_count + 1)]
+
+    expected_by_date = []
+    for _, rows in frame.loc[index, "feature"].groupby(level="datetime"):
+        with torch.no_grad():
+            features = torch.from_numpy(rows.to_numpy()).float()
+            scores = trainer.dnn_model(features).squeeze(1).numpy()
+        expected_by_date.append(pd.Series(scores, index=rows.index))
+    pd.testing.assert_series_equal(prediction, pd.concat(expected_by_date).reindex(index))
+    if loss == "ordinal":
+        assert prediction.between(0.0, 1.0).all()
+
+
+def test_date_predict_checks_fitted_and_returns_empty_series_for_empty_test_data() -> None:
+    trainer = _trainer(batch_mode="date", train_drop_last=False)
+    dataset = FrameDataset()
+    dataset.frames["test"] = dataset.frames["test"].iloc[:0]
+
+    with pytest.raises(ValueError, match="model is not fitted yet!"):
+        trainer.predict(dataset)
+
+    trainer.fitted = True
+    result = trainer.predict(dataset)
+    pd.testing.assert_series_equal(result, pd.Series(dtype=float, index=dataset.frames["test"].index))
+
+
+def test_sample_predict_preserves_fixed_size_batches() -> None:
+    trainer = _trainer(CrossSectionalModel, batch_mode="sample", batch_size=2)
+    trainer.fitted = True
+    dataset = FrameDataset()
+    frame = dataset.frames["test"].iloc[:4].copy()
+    frame[("feature", "f1")] = 1.0
+    dataset.frames["test"] = frame
+
+    prediction = trainer.predict(dataset)
+
+    assert trainer.dnn_model.batch_dates == [[1.0, 1.0], [1.0, 1.0]]
+    pd.testing.assert_index_equal(prediction.index, frame.index)
+    np.testing.assert_allclose(prediction.to_numpy(), [-1.0, 1.0, -1.0, 1.0])
 
 
 @pytest.mark.parametrize("loss", ["pairwise", "listnet", "tail_listnet"])
