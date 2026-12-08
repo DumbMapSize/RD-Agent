@@ -31,8 +31,8 @@ data_handler_config: &data_handler_config
           kwargs:
               fields_group: feature
               clip_outlier: true
-              fit_start_time: 2021-02-22
-              fit_end_time: 2024-02-21
+              fit_start_time: 2023-08-10
+              fit_end_time: 2025-08-06
         - class: Fillna
           kwargs:
               fields_group: feature
@@ -72,20 +72,105 @@ port_analysis_config: &port_analysis_config
 
 multi_fold:
     folds:
-        - name: F1_2022_2023
-          train: [2018-02-22, 2021-02-19]
-          valid: [2021-02-24, 2022-02-24]
-          test: [2022-03-01, 2023-08-31]
-        - name: F2_2023_2025
-          train: [2019-08-26, 2022-08-24]
-          valid: [2022-08-29, 2023-08-29]
-          test: [2023-09-01, 2025-02-27]
-        - name: F3_2025_2026
-          train: [2021-02-22, 2024-02-21]
-          valid: [2024-02-26, 2025-02-25]
-          test: [2025-02-28, 2026-09-10]
+        - name: F01_202203
+          train: [2019-02-25, 2021-02-22]
+          valid: [2021-02-25, 2022-02-25]
+          test: [2022-03-01, 2022-05-30]
+        - name: F02_202205
+          train: [2019-05-27, 2021-05-24]
+          valid: [2021-05-27, 2022-05-27]
+          test: [2022-05-31, 2022-08-23]
+        - name: F03_202208
+          train: [2019-08-22, 2021-08-18]
+          valid: [2021-08-23, 2022-08-22]
+          test: [2022-08-24, 2022-11-23]
+        - name: F04_202211
+          train: [2019-11-22, 2021-11-17]
+          valid: [2021-11-22, 2022-11-22]
+          test: [2022-11-24, 2023-02-23]
+        - name: F05_202302
+          train: [2020-02-24, 2022-02-17]
+          valid: [2022-02-22, 2023-02-22]
+          test: [2023-02-24, 2023-05-24]
+        - name: F06_202305
+          train: [2020-05-25, 2022-05-18]
+          valid: [2022-05-23, 2023-05-23]
+          test: [2023-05-25, 2023-08-18]
+        - name: F07_202308
+          train: [2020-08-17, 2022-08-12]
+          valid: [2022-08-17, 2023-08-17]
+          test: [2023-08-21, 2023-11-20]
+        - name: F08_202311
+          train: [2020-11-17, 2022-11-14]
+          valid: [2022-11-17, 2023-11-17]
+          test: [2023-11-21, 2024-02-21]
+        - name: F09_202402
+          train: [2021-02-22, 2023-02-15]
+          valid: [2023-02-20, 2024-02-20]
+          test: [2024-02-22, 2024-05-22]
+        - name: F10_202405
+          train: [2021-05-21, 2023-05-17]
+          valid: [2023-05-22, 2024-05-21]
+          test: [2024-05-23, 2024-08-15]
+        - name: F11_202408
+          train: [2021-08-16, 2023-08-09]
+          valid: [2023-08-14, 2024-08-14]
+          test: [2024-08-16, 2024-11-18]
+        - name: F12_202411
+          train: [2021-11-15, 2023-11-10]
+          valid: [2023-11-15, 2024-11-15]
+          test: [2024-11-19, 2025-02-19]
+        - name: F13_202502
+          train: [2022-02-18, 2024-02-06]
+          valid: [2024-02-19, 2025-02-18]
+          test: [2025-02-20, 2025-05-20]
+        - name: F14_202505
+          train: [2022-05-19, 2024-05-15]
+          valid: [2024-05-20, 2025-05-19]
+          test: [2025-05-21, 2025-08-13]
+        - name: F15_202508
+          train: [2022-08-12, 2024-08-07]
+          valid: [2024-08-12, 2025-08-12]
+          test: [2025-08-14, 2025-11-13]
+        - name: F16_202511
+          train: [2022-11-14, 2024-11-07]
+          valid: [2024-11-12, 2025-11-12]
+          test: [2025-11-14, 2026-02-09]
+        - name: F17_202602
+          train: [2023-02-06, 2025-01-24]
+          valid: [2025-02-06, 2026-02-06]
+          test: [2026-02-10, 2026-05-18]
+        - name: F18_202605
+          train: [2023-05-15, 2025-05-12]
+          valid: [2025-05-15, 2026-05-15]
+          test: [2026-05-19, 2026-08-11]
+        - name: F19_202608
+          train: [2023-08-10, 2025-08-06]
+          valid: [2025-08-11, 2026-08-10]
+          test: [2026-08-12, 2026-09-10]
     seeds: [42, 123, 2024]
     blend: rank_avg
+    eval_topks: [20, 30]
+    two_stage:
+        enabled: true
+        monitor: rank_ic_mean
+        secondary_monitor: rank_icir
+        candidate_step: 5
+        smoothing_window: 3
+        tie_break: median
+        tie_tolerance: 0.001
+        secondary_tie_tolerance: 0.0
+        top_quantile: 0.2
+        min_cross_section: 30
+        min_monitor_value: 0.0
+        min_secondary_monitor_value: 0.0
+        min_coverage: 0.8
+        max_nan_ratio: 0.2
+        min_labeled_days: 20
+        rank_ic_early_stopping_rounds: 50
+        rank_ic_min_delta: 0.0
+        rank_ic_min_rounds: 50
+        fallback: simple
 
 task:
     model:
@@ -115,9 +200,9 @@ task:
                 module_path: qlib.contrib.data.handler
                 kwargs: *data_handler_config
             segments:
-                train: [2021-02-22, 2024-02-21]
-                valid: [2024-02-26, 2025-02-25]
-                test: [2025-02-28, 2026-09-10]
+                train: [2023-08-10, 2025-08-06]
+                valid: [2025-08-11, 2026-08-10]
+                test: [2026-08-12, 2026-09-10]
     record: 
         - class: SignalRecord
           module_path: qlib.workflow.record_temp

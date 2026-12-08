@@ -1,3 +1,4 @@
+import hashlib
 import json
 import pickle
 import shutil
@@ -118,6 +119,28 @@ def test_invalid_multi_fold_summary_keeps_other_feedback_evidence(tmp_path, summ
     assert "multi_fold" not in current and current["multi_fold_unavailable_reason"]
     assert current["prediction"]["finite_fraction"] == 1
     assert current["topk_labels"]["mean_excess_label"] == pytest.approx(.3)
+
+
+def test_multi_fold_evidence_preserves_diagnostics_and_hashes_only_folds(tmp_path):
+    factor, factor_artifacts = _experiment(tmp_path / "factor")
+    model, model_artifacts = _experiment(tmp_path / "model")
+    folds = [{"name": "first", "train": ["2023-01-03", "2024-12-27"], "valid": ["2025-01-02", "2025-12-26"],
+              "test": ["2025-12-30", "2026-03-31"]}]
+    nn_summary = {"folds": folds, "seeds": [42], "overall": {"portfolio_by_topk": {"20": {}, "30": {}}},
+                  "annual": {"2026": {"test_dates": 60}}, "per_fold": {}}
+    factor_summary = {
+        **nn_summary, "seeds": [42, 123, 2024],
+        "overall": {**nn_summary["overall"], "lgbm_two_stage": {"total_fits": 3}},
+        "factor_diagnostics": {"factor_a": {"lgbm_gain_rank": 2}},
+    }
+    for artifacts, summary in [(factor_artifacts, factor_summary), (model_artifacts, nn_summary)]:
+        (artifacts / "multi_fold_summary.json").write_text(json.dumps(summary, allow_nan=False))
+    comparison = json.loads(module._comparison_evidence(factor, model).splitlines()[-1])
+    assert comparison["Current"]["multi_fold"] == factor_summary
+    assert comparison["SOTA"]["multi_fold"] == nn_summary
+    assert comparison["Aligned_samples"]["multi_fold_spec"] is True
+    digest = hashlib.sha256(json.dumps({"folds": folds}, sort_keys=True).encode()).hexdigest()
+    assert module._experiment_evidence(factor)["_samples"]["multi_fold_spec"] == digest
 
 
 @pytest.mark.parametrize("fault", ["missing", "ambiguous", "wrong_report", "bad_pickle"])

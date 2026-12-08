@@ -2,12 +2,14 @@ import json
 import random
 import re
 from copy import deepcopy
+from dataclasses import asdict, replace
 from datetime import date
 from pathlib import Path
 from shutil import copytree
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import pytest
@@ -15,15 +17,17 @@ import yaml
 from mlflow.tracking import MlflowClient
 from qlib.contrib.eva.alpha import calc_ic
 from qlib.contrib.evaluate import risk_analysis
+from qlib.contrib.model.gbdt import LGBModel
 from qlib.data.dataset import TSDatasetH
 from qlib.data.dataset.handler import DataHandlerLP
+from qlib.data.dataset.loader import StaticDataLoader
 from qlib.data.dataset.processor import RobustZScoreNorm
 from qlib.workflow import record_temp
 from qlib.workflow.recorder import MLflowRecorder
 
 from rdagent.scenarios.qlib.developer.feedback import _comparison_evidence, _experiment_evidence
-from rdagent.scenarios.qlib.experiment import multi_fold_eval as multi
-from rdagent.scenarios.qlib.experiment import workspace
+from rdagent.scenarios.qlib.experiment import lightgbm_two_stage as lgbm
+from rdagent.scenarios.qlib.experiment import multi_fold_eval as multi, workspace
 from rdagent.utils.env import EnvResult
 
 FOLDS = [
@@ -32,11 +36,27 @@ FOLDS = [
     {"name": "second", "train": ["2026-01-05", "2026-01-07"], "valid": ["2026-01-08", "2026-01-09"],
      "test": ["2026-01-12", "2026-01-13"]},
 ]
-R3 = [
-    ("F1_2022_2023", ["2018-02-22", "2021-02-19"], ["2021-02-24", "2022-02-24"], ["2022-03-01", "2023-08-31"]),
-    ("F2_2023_2025", ["2019-08-26", "2022-08-24"], ["2022-08-29", "2023-08-29"], ["2023-09-01", "2025-02-27"]),
-    ("F3_2025_2026", ["2021-02-22", "2024-02-21"], ["2024-02-26", "2025-02-25"], ["2025-02-28", "2026-09-10"]),
-]
+S5 = """\
+F01_202203 2019-02-25 2021-02-22 2021-02-25 2022-02-25 2022-03-01 2022-05-30
+F02_202205 2019-05-27 2021-05-24 2021-05-27 2022-05-27 2022-05-31 2022-08-23
+F03_202208 2019-08-22 2021-08-18 2021-08-23 2022-08-22 2022-08-24 2022-11-23
+F04_202211 2019-11-22 2021-11-17 2021-11-22 2022-11-22 2022-11-24 2023-02-23
+F05_202302 2020-02-24 2022-02-17 2022-02-22 2023-02-22 2023-02-24 2023-05-24
+F06_202305 2020-05-25 2022-05-18 2022-05-23 2023-05-23 2023-05-25 2023-08-18
+F07_202308 2020-08-17 2022-08-12 2022-08-17 2023-08-17 2023-08-21 2023-11-20
+F08_202311 2020-11-17 2022-11-14 2022-11-17 2023-11-17 2023-11-21 2024-02-21
+F09_202402 2021-02-22 2023-02-15 2023-02-20 2024-02-20 2024-02-22 2024-05-22
+F10_202405 2021-05-21 2023-05-17 2023-05-22 2024-05-21 2024-05-23 2024-08-15
+F11_202408 2021-08-16 2023-08-09 2023-08-14 2024-08-14 2024-08-16 2024-11-18
+F12_202411 2021-11-15 2023-11-10 2023-11-15 2024-11-15 2024-11-19 2025-02-19
+F13_202502 2022-02-18 2024-02-06 2024-02-19 2025-02-18 2025-02-20 2025-05-20
+F14_202505 2022-05-19 2024-05-15 2024-05-20 2025-05-19 2025-05-21 2025-08-13
+F15_202508 2022-08-12 2024-08-07 2024-08-12 2025-08-12 2025-08-14 2025-11-13
+F16_202511 2022-11-14 2024-11-07 2024-11-12 2025-11-12 2025-11-14 2026-02-09
+F17_202602 2023-02-06 2025-01-24 2025-02-06 2026-02-06 2026-02-10 2026-05-18
+F18_202605 2023-05-15 2025-05-12 2025-05-15 2026-05-15 2026-05-19 2026-08-11
+F19_202608 2023-08-10 2025-08-06 2025-08-11 2026-08-10 2026-08-12 2026-09-10
+""".splitlines()
 TEMPLATE_DIR = Path(multi.__file__).parent
 TEMPLATES = sorted(TEMPLATE_DIR.glob("*_template/conf*.yaml"))
 
@@ -45,13 +65,23 @@ TEMPLATES = sorted(TEMPLATE_DIR.glob("*_template/conf*.yaml"))
 def test_templates_use_fixed_schedule(path):
     config = yaml.safe_load(multi.render_template(str(path)))
     folds, seeds = multi._parse_multi_fold(config["multi_fold"])
-    assert [(f["name"], f["train"], f["valid"], f["test"]) for f in folds] == R3
-    assert seeds == ([42, 123, 2024] if config["task"]["model"]["class"] == "LGBModel" else [42])
-    if config["task"]["model"]["class"] == "LGBModel":
+    assert [" ".join([f["name"], *f["train"], *f["valid"], *f["test"]]) for f in folds] == S5
+    is_lgbm = config["task"]["model"]["class"] == "LGBModel"
+    assert seeds == ([42, 123, 2024] if is_lgbm else [42])
+    assert multi._parse_eval_topks(config["multi_fold"]) == [20, 30]
+    assert multi._parse_two_stage(config["multi_fold"]).enabled is is_lgbm
+    if is_lgbm:
         assert config["task"]["model"]["kwargs"]["deterministic"] is True
+        assert config["multi_fold"]["two_stage"] == asdict(lgbm.TwoStageConfig(enabled=True))
+    else:
+        assert "two_stage" not in config["multi_fold"]
     assert config["multi_fold"]["blend"] == "rank_avg"
     assert config["port_analysis_config"]["backtest"]["start_time"] == date(2022, 3, 2)
     assert config["port_analysis_config"]["backtest"]["end_time"] == date(2026, 9, 11)
+    strategy = config["port_analysis_config"]["strategy"]["kwargs"]
+    assert (strategy["topk"], strategy["n_drop"], strategy["forbid_all_trade_at_limit"]) == (20, 2, False)
+    exchange = config["port_analysis_config"]["backtest"]["exchange_kwargs"]
+    assert (exchange["open_cost"], exchange["close_cost"]) == (0.0005, 0.001)
     handler = config["data_handler_config"]
     assert (str(handler["start_time"]), str(handler["end_time"])) == ("2017-09-04", "2026-09-14")
     assert {
@@ -61,12 +91,19 @@ def test_templates_use_fixed_schedule(path):
     assert [str(norm["fit_start_time"]), str(norm["fit_end_time"])] == folds[-1]["train"]
     prompts = yaml.safe_load((TEMPLATE_DIR / "prompts.yaml").read_text(encoding="utf-8"))
     for key in ("qlib_factor_experiment_setting", "qlib_model_experiment_setting"):
-        setting = prompts[key]
-        assert re.findall(r"\d{4}-\d{2}-\d{2}", setting) == [day for fold in folds for day in fold["test"]]
-        for fold in folds:
-            assert f"{fold['name'].split('_')[0]}: {'..'.join(fold['test'])}" in setting
-        assert "R3" in setting and "3-year rolling train + 1-year validation" in setting
-        assert (f"{len(seeds)}-seed rank average" if len(seeds) > 1 else f"({len(seeds)} seed)") in setting
+        assert re.findall(r"\d{4}-\d{2}-\d{2}", prompts[key]) == [folds[0]["test"][0], folds[-1]["test"][1]]
+
+
+@pytest.mark.parametrize("topks", [[], [20, 20], [True], [0], [20.0], "20"])
+def test_invalid_eval_topks(topks):
+    with pytest.raises(ValueError, match="eval_topks"):
+        multi._parse_eval_topks({"eval_topks": topks})
+
+
+@pytest.mark.parametrize("options", [False, {"enabled": "true"}, {"candidate_step": 0}, {"smoothing_window": True}])
+def test_invalid_two_stage_options(options):
+    with pytest.raises(ValueError, match="two_stage"):
+        multi._parse_two_stage({"two_stage": options})
 
 
 @pytest.mark.parametrize(("change", "error"), [
@@ -158,14 +195,16 @@ def test_fold_summary_marks_portfolio_metrics_unavailable_when_report_dates_are_
         assert first[key] is None and second[key] is not None
 
 
-@pytest.mark.parametrize(("dataset_type", "seeds", "invalid_seed", "invalid_mode"), [
-    ("DatasetH", [42, 123], None, None),
-    ("TSDatasetH", [42], None, None),
-    ("DatasetH", [42, 123], 123, "all_nan"),
-    ("DatasetH", [42, 123], 123, "pos_inf"),
-    ("DatasetH", [42, 123], 123, "neg_inf"),
+@pytest.mark.parametrize(("dataset_type", "seeds", "invalid_seed", "invalid_mode", "two_stage"), [
+    ("DatasetH", [42, 123], None, None, False),
+    ("DatasetH", [42, 123], None, None, True),
+    ("TSDatasetH", [42], None, None, True),
+    ("DatasetH", [42, 123], 123, "all_nan", False),
+    ("DatasetH", [42, 123], 123, "pos_inf", False),
+    ("DatasetH", [42, 123], 123, "neg_inf", False),
 ])
-def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seeds, invalid_seed, invalid_mode):
+def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seeds, invalid_seed, invalid_mode, two_stage):
+    refit = two_stage and dataset_type == "DatasetH"
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
     monkeypatch.setenv("_QLIB_RDAGENT_EXECUTION_ID", "synthetic-evaluation")
@@ -183,7 +222,21 @@ def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seed
     raw.loc[(dates[4], "d"), ("label", "LABEL0")] = np.nan
     original = raw.copy()
     load = Mock(return_value=raw)
-    monkeypatch.setattr(multi, "TestLoader", lambda: SimpleNamespace(load=load), raising=False)
+    children = [StaticDataLoader(raw[[("feature", "risk")]])] if two_stage else []
+    monkeypatch.setattr(multi, "TestLoader", lambda: SimpleNamespace(load=load, data_loader_l=children), raising=False)
+    models, calls, residuals = [], [], []
+
+    def calibrate(model, dataset, options, reweighter):
+        fold = next(fold for fold in FOLDS if fold["test"] == dataset.segments["test"])
+        assert dataset.segments == {name: fold[name] for name in ("train", "valid", "test")}
+        assert options.enabled
+        assert not hasattr(model, "fit_dataset")
+        test = slice(*fold["test"])
+        residuals.append(dataset.handler.fetch(test, col_set="label", data_key=DataHandlerLP.DK_L).iloc[:, 0])
+        return (50, False) if model.seed == 42 else (65, True)
+
+    calibration = Mock(side_effect=calibrate if refit else AssertionError("unexpected calibration"))
+    monkeypatch.setattr(lgbm, "calibrate", calibration)
 
     fits = []
     original_fit = RobustZScoreNorm.fit
@@ -193,10 +246,10 @@ def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seed
         original_fit(self, frame)
 
     monkeypatch.setattr(RobustZScoreNorm, "fit", fit_normalizer)
-    models, calls, residuals = [], [], []
 
     class TestModel:
-        def fit(self, dataset):
+        def fit(self, dataset, **kwargs):
+            self.fit_dataset = dataset
             fold = next(fold["name"] for fold in FOLDS if fold["test"] == dataset.segments["test"])
             marker = f"Multi-fold run: fold={fold}; seed={self.seed}"
             assert re.search(
@@ -207,15 +260,24 @@ def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seed
             raw_index = dataset.handler.fetch(data_key=DataHandlerLP.DK_R).index
             assert raw_index.get_level_values("datetime").min() == dates[0]
             assert raw_index.get_level_values("datetime").max() == pd.Timestamp(dataset.segments["test"][1])
+            if refit:
+                spec = next(spec for spec in FOLDS if spec["name"] == fold)
+                assert dataset.segments == {"train": [spec["train"][0], spec["valid"][1]], "test": spec["test"]}
+                assert kwargs == {"num_boost_round": 50 if self.seed == 42 else 65, "early_stopping_rounds": 0}
+                self.model = SimpleNamespace(feature_importance=lambda importance_type: [2])
+            else:
+                assert kwargs == {}
             if dataset_type == "TSDatasetH":
                 assert isinstance(dataset, TSDatasetH)
                 assert dataset.step_len == 2 and dates[0] in dataset.cal
                 np.testing.assert_array_equal(dataset.prepare("train", col_set="feature")[0].shape, (2, 1))
-            test = slice(*dataset.segments["test"])
-            residuals.append(dataset.handler.fetch(test, col_set="label", data_key=DataHandlerLP.DK_L).iloc[:, 0])
+            if not refit:
+                test = slice(*dataset.segments["test"])
+                residuals.append(dataset.handler.fetch(test, col_set="label", data_key=DataHandlerLP.DK_L).iloc[:, 0])
             calls.append((random.random(), np.random.rand()))
 
         def predict(self, dataset):
+            assert self.fit_dataset is dataset
             labels = record_temp.SignalRecord.generate_label(dataset)
             if self.seed == invalid_seed and invalid_mode == "all_nan":
                 return pd.Series(np.nan, index=labels.index)
@@ -243,6 +305,9 @@ def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seed
     )
     backtest = Mock(return_value=({"1day": (report, {})}, {}))
     monkeypatch.setattr(record_temp, "normal_backtest", backtest)
+    extra_report = report.assign(**{"return": report["return"] * 0.75})
+    extra_backtest = Mock(return_value=({"1day": (extra_report, {})}, {}))
+    monkeypatch.setattr(multi, "backtest", extra_backtest)
 
     config = {
         "qlib_init": {"provider_uri": str(tmp_path)},
@@ -280,11 +345,17 @@ def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seed
              "module_path": "rdagent.scenarios.qlib.experiment.limit_expression_record",
              "kwargs": {"indicator_analysis_freq": [], "config": {
                  "strategy": {"class": "TopkDropoutStrategy", "module_path": "qlib.contrib.strategy",
-                              "kwargs": {"signal": "<PRED>", "topk": 2}},
-                 "backtest": {"start_time": str(report.index[0].date()), "end_time": str(report.index[-1].date())},
+                              "kwargs": {"signal": "<PRED>", "topk": 20 if refit else 2}},
+                 "backtest": {"start_time": str(report.index[0].date()), "end_time": str(report.index[-1].date()),
+                              "exchange_kwargs": {"limit_threshold": ["OpeningLimit($limit_rate, 1)",
+                                                                       "OpeningLimit($limit_rate, -1)"]}},
              }}},
         ],
     }
+    if two_stage:
+        config["multi_fold"]["two_stage"] = {"enabled": True}
+    if refit:
+        config["multi_fold"]["eval_topks"] = [20, 30]
     config_path = tmp_path / "conf.yaml"
     config_path.write_text(yaml.safe_dump(config).replace("JINJA_DATASET", "{{ dataset_class }}"))
     monkeypatch.setattr(multi, "sys_config", Mock(wraps=multi.sys_config))
@@ -304,14 +375,24 @@ def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seed
 
     load.assert_called_once_with("csi300", str(dates[0].date()), str(dates[-1].date()))
     pd.testing.assert_frame_equal(raw, original)
-    assert fits == [(*fold["train"], pd.Timestamp(fold["test"][1])) for fold in FOLDS]
+    expected_fits = []
+    for fold in FOLDS:
+        last = pd.Timestamp(fold["test"][1])
+        expected_fits.append((*fold["train"], last))
+        if refit:
+            expected_fits.append((fold["train"][0], fold["valid"][1], last))
+    assert fits == expected_fits
     expected_kwargs = []
     for seed in seeds * len(FOLDS):
         kwargs = {"n_estimators": 10, "seed": seed}
         if dataset_type == "DatasetH":
             kwargs.update(feature_fraction_seed=seed, bagging_seed=seed, data_random_seed=seed)
         expected_kwargs.append(kwargs)
+        if refit:
+            expected_kwargs.append({**{key: val for key, val in kwargs.items() if key != "n_estimators"},
+                                    "num_boost_round": 50 if seed == 42 else 65, "early_stopping_rounds": 0})
     assert models == expected_kwargs
+    assert calibration.call_count == (len(seeds) * len(FOLDS) if refit else 0)
     assert calls[:len(seeds)] == calls[len(seeds):]
     assert config["task"]["model"]["kwargs"] == {"n_estimators": 10}
 
@@ -341,6 +422,35 @@ def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seed
     summary = json.loads(path.read_text())
     json.dumps(summary, allow_nan=False)
     assert summary["folds"] == FOLDS and summary["seeds"] == seeds
+    if refit:
+        backtest.assert_called_once()
+        extra_backtest.assert_called_once()
+        primary = backtest.call_args.kwargs
+        extra = extra_backtest.call_args.kwargs
+        assert extra["strategy"]["class"] == primary["strategy"]["class"] == "HistoricalTopkDropoutStrategy"
+        assert primary["strategy"]["kwargs"]["topk"] == 20 and extra["strategy"]["kwargs"]["topk"] == 30
+        pd.testing.assert_frame_equal(extra["strategy"]["kwargs"]["signal"], scores)
+        assert extra["executor"] == primary["executor"]
+        assert extra["exchange_kwargs"] == primary["exchange_kwargs"]
+        assert isinstance(extra["exchange_kwargs"]["limit_threshold"], tuple)
+        expected = {"20": multi._portfolio_metrics(report), "30": multi._portfolio_metrics(extra_report)}
+        assert summary["overall"]["portfolio_by_topk"] == expected
+        assert summary["overall"]["k20_30_mean"] == pytest.approx({
+            key: (value + expected["30"][key]) / 2 for key, value in expected["20"].items()
+        })
+        assert summary["overall"]["lgbm_two_stage"] == {
+            "median_num_boost_round": 57.5, "min_num_boost_round": 50, "max_num_boost_round": 65,
+            "fallback_count": 2, "total_fits": 4,
+        }
+    else:
+        extra_backtest.assert_not_called()
+        assert {"lgbm_two_stage", "portfolio_by_topk", "k20_30_mean"}.isdisjoint(summary["overall"])
+    if two_stage:
+        stats = summary["factor_diagnostics"]["risk"]
+        assert stats["lgbm_gain_share"] == stats["lgbm_split_share"] == (1.0 if refit else None)
+        assert stats["lgbm_gain_rank"] == (1 if refit else None)
+    else:
+        assert "factor_diagnostics" not in summary
     assert summary["overall"]["rank_ic"] == pytest.approx(run.data.metrics["Rank IC"])
     if dataset_type == "TSDatasetH":
         assert summary["overall"]["rank_icir"] is None
@@ -394,3 +504,215 @@ def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seed
     path.unlink()
     assert "multi_fold" not in _experiment_evidence(exp)
     assert "multi_fold_spec" not in json.loads(_comparison_evidence(exp, exp).splitlines()[-1])["Aligned_samples"]
+
+
+def test_annual_summary_groups_signals_and_trades_by_their_calendar_year(monkeypatch):
+    dates = pd.to_datetime(["2025-12-30", "2025-12-31", "2026-01-05", "2026-01-06", "2026-01-07"])
+    monkeypatch.setattr(multi, "D", SimpleNamespace(calendar=lambda **kwargs: dates))
+    index = pd.MultiIndex.from_product([dates[:-1], list("abc")], names=["datetime", "instrument"])
+    scores = pd.Series(np.tile([1., 2., 3.], 4), index=index)
+    labels = scores.copy()
+    labels.loc["2026-01-05":] *= -1
+    report = pd.DataFrame({"return": [.01, -.02, -.01, -.03], "bench": 0., "cost": .001}, index=dates[1:])
+    folds = [{"name": "first", "test": ["2025-12-30", "2025-12-31"]},
+             {"name": "second", "test": ["2026-01-05", "2026-01-06"]}]
+    summary = multi._summary(folds, [42], scores, labels, labels, report)
+    for year, trades, ic in [("2025", 1, 1), ("2026", 3, -1)]:
+        metrics = summary["annual"][year]
+        assert metrics["test_dates"] == 2 and metrics["report_dates"] == trades
+        assert metrics["rank_ic"] == metrics["resid_rank_ic"] == ic
+        assert metrics["rank_icir"] is None and metrics["resid_rank_icir"] is None
+        assert {k: metrics[k] for k in multi._portfolio_metrics(report)} == multi._portfolio_metrics(report.loc[year])
+    first, second = (summary["per_fold"][fold["name"]]["ann_excess_return_with_cost"] for fold in folds)
+    assert summary["overall"]["fold_summary"] == {
+        "fold_count": 2, "positive_net_excess_folds": 0, "positive_resid_rank_ic_folds": 1,
+        "median_fold_ann_excess": (first + second) / 2, "worst_fold_name": "second", "worst_fold_ann_excess": second,
+    }
+    json.dumps(summary, allow_nan=False)
+
+
+def test_dynamic_factor_diagnostics_use_raw_coverage_fractional_ties_and_positional_importance():
+    date = pd.Timestamp("2026-09-10")
+    index = pd.MultiIndex.from_product([[date, date + pd.Timedelta(days=1)], range(24)],
+                                       names=["datetime", "instrument"])
+    data = [0, 1, 1, 1, *range(4, 22), np.nan, np.inf]
+    raw = pd.DataFrame({("feature", "risk"): 1., ("feature", "dynamic"): data + [999] * 24,
+                        ("feature", "OPEN0"): 0.}, index=index)
+    static = StaticDataLoader(raw[[("feature", "dynamic"), ("feature", "OPEN0")]])
+    loader = SimpleNamespace(data_loader_l=[static])
+    assert multi._dynamic_factor_names(loader, raw) == ["dynamic"]
+    labels = pd.Series(np.arange(24) / 10_000, index=index[:24])
+    residuals = -labels
+    columns = raw["feature"].columns
+    importances = []
+    for gain, split in [([0, 2, 8], [0, 4, 6]), ([2, 6, 2], [2, 8, 0])]:
+        booster = Mock()
+        booster.feature_name.return_value = ["Column_0", "Column_1", "Column_2"]
+        booster.feature_importance.side_effect = lambda importance_type: {"gain": gain, "split": split}[importance_type]
+        importances.append(lgbm.feature_importance(SimpleNamespace(model=booster), columns))
+        booster.feature_name.assert_not_called()
+    diagnostics = multi._factor_diagnostics(raw, ["dynamic"], labels, residuals, importances)
+    dynamic = diagnostics["dynamic"]
+    assert dynamic["finite_fraction"] == pytest.approx(22 / 24)
+    assert dynamic["nonzero_finite_fraction"] == pytest.approx(21 / 24)
+    assert dynamic["standalone_resid_rank_ic"] == pytest.approx(-0.9988700550129496)
+    assert dynamic["standalone_top20_excess_bps"] == pytest.approx(-0.05)
+    assert dynamic["lgbm_gain_share"] == pytest.approx(.4)
+    assert dynamic["lgbm_split_share"] == pytest.approx(.6)
+    assert dynamic["lgbm_gain_rank"] == 2
+    json.dumps(diagnostics, allow_nan=False)
+
+
+def _candidate(rank_ic, rank_icir=1., **kwargs):
+    return {"rank_ic_mean": rank_ic, "rank_icir": rank_icir, "coverage": .9,
+            "nan_ratio": .1, "labeled_days": 30, **kwargs}
+
+
+def test_round_selection_smooths_gates_and_breaks_ties_by_secondary_and_upper_median():
+    options = lgbm.TwoStageConfig()
+    plateau = [(45, _candidate(1.)), *((i, _candidate(.3)) for i in (50, 55, 60, 65))]
+    assert lgbm._select_rounds(plateau, options) == 60
+    assert lgbm._select_rounds(plateau[:1], options) is None
+    peak = [(i, _candidate(value)) for i, value in zip((50, 55, 60, 65, 70), (.4, .01, .5, .01, .4))]
+    assert lgbm._select_rounds(peak, replace(options, smoothing_window=1)) == 60
+    assert lgbm._select_rounds(peak, options) == 65
+    assert lgbm._select_rounds([(50, _candidate(.3, 2)), (55, _candidate(.3005, 1))], options) == 50
+    assert lgbm._select_rounds([(50, _candidate(.3, -1))], options) is None
+    assert lgbm._select_rounds([(50, _candidate(-.3))], options) is None
+    for gate, value in [("coverage", .7), ("nan_ratio", .3), ("labeled_days", 19)]:
+        assert lgbm._select_rounds([(50, _candidate(.3) | {gate: value})], options) is None
+
+
+def _lgbm_data(*, degenerate=False, missing_validation=False):
+    dates = pd.bdate_range("2026-01-05", periods=7)
+    index = pd.MultiIndex.from_product([dates, range(36)], names=["datetime", "instrument"])
+    signal = np.tile(np.linspace(-1, 1, 36), len(dates))
+    labels = signal.copy()
+    if degenerate:
+        labels[3 * 36:6 * 36] = 0.8
+    if missing_validation:
+        labels[3 * 36:6 * 36] = np.nan
+    raw = pd.DataFrame({("feature", "signal"): signal, ("label", "LABEL0"): labels}, index=index)
+    fold = {"train": ["2026-01-05", "2026-01-07"], "valid": ["2026-01-08", "2026-01-12"],
+            "test": ["2026-01-13", "2026-01-13"]}
+    config = {"class": "DatasetH", "kwargs": {"handler": {"kwargs": {"learn_processors": ["DropnaLabel"]}}}}
+    return multi._fold_dataset(config, raw, fold)
+
+
+@pytest.mark.parametrize("degenerate", [False, True])
+def test_native_lightgbm_calibration_patience_and_loss_fallback(monkeypatch, degenerate):
+    dataset = _lgbm_data(degenerate=degenerate)
+    options = replace(lgbm.TwoStageConfig(), candidate_step=2, rank_ic_min_rounds=4,
+                      rank_ic_early_stopping_rounds=4, min_labeled_days=3)
+    model = LGBModel(num_boost_round=12, num_threads=1, min_data_in_leaf=5, num_leaves=4)
+    if degenerate:
+        history = {}
+        datasets, names = zip(*model._prepare_data(dataset))
+        lgb.train(model.params, datasets[0], num_boost_round=12, valid_sets=list(datasets), valid_names=list(names),
+                  callbacks=[lgb.record_evaluation(history)])
+        iteration = int(np.argmin(history["valid"]["l2"])) + 1
+        assert lgbm.calibrate(model, dataset, options) == (iteration, True)
+    else:
+        def plateau(self, scores):
+            assert np.isfinite(scores).all() and np.ptp(scores) > 0
+            return _candidate(.3) | {"labeled_days": 3}
+
+        measured = Mock(side_effect=plateau)
+        def measure(self, scores):
+            return measured(self, scores)
+        monkeypatch.setattr(lgbm.PreparedRankSignalMetrics, "compute", measure)
+        assert lgbm.calibrate(model, dataset, options) == (6, False)
+        assert measured.call_count == 4  # Rounds 2, 4, 6, 8. Patience starts at round 4.
+
+
+def test_real_final_refit_uses_selected_rounds_when_validation_has_no_labels(monkeypatch):
+    dataset = _lgbm_data(missing_validation=True)
+    options = replace(lgbm.TwoStageConfig(), rank_ic_min_rounds=2, candidate_step=2, min_labeled_days=1)
+    original = {"class": "LGBModel", "module_path": "qlib.contrib.model.gbdt",
+                "kwargs": {"num_iterations": 4, "early_stopping_round": 1, "num_threads": 1, "min_data_in_leaf": 5}}
+    dataset.prepare = Mock(wraps=dataset.prepare)
+    calibration = multi._seeded_model(original, 42)
+    rounds, fallback = lgbm.calibrate(calibration, dataset, options)
+    assert rounds == 4 and fallback
+    assert dataset.segments["valid"] == ["2026-01-08", "2026-01-12"]
+    assert any(call.args == ("valid",) and call.kwargs == {"col_set": "feature", "data_key": DataHandlerLP.DK_I}
+               for call in dataset.prepare.call_args_list)
+    assert any(call.args == ("valid",) and call.kwargs == {"col_set": "label", "data_key": DataHandlerLP.DK_L}
+               for call in dataset.prepare.call_args_list)
+
+    raw = dataset.handler.fetch(col_set=DataHandlerLP.CS_RAW, data_key=DataHandlerLP.DK_R)
+    config = {"class": "DatasetH", "kwargs": {"handler": {"kwargs": {"learn_processors": ["DropnaLabel"]}}}}
+    deploy = multi._fold_dataset(config, raw, {"train": ["2026-01-05", "2026-01-12"], "test": dataset.segments["test"]})
+    deployed = multi._seeded_model(lgbm.final_refit_config(original, rounds), 42)
+    monkeypatch.setattr(multi.R, "log_metrics", Mock())
+    deployed.fit(deploy, num_boost_round=rounds, early_stopping_rounds=0)
+    assert deployed.model.current_iteration() == rounds
+    assert deployed.model.feature_name() == ["Column_0"]
+    importance = lgbm.feature_importance(deployed, deploy.prepare("train", col_set="feature").columns)
+    assert importance.loc["signal"].to_dict() == {"gain": 1., "split": 1.}
+    prediction = deployed.predict(deploy)
+    assert len(prediction) == 36 and prediction.index.get_level_values("datetime").unique().tolist() == [
+        pd.Timestamp("2026-01-13")
+    ]
+
+
+def test_prepared_rank_metrics_match_daily_spearman_with_missing_scores():
+    dataset = _lgbm_data()
+    feature = dataset.prepare("valid", col_set="feature", data_key=DataHandlerLP.DK_I).iloc[:, 0]
+    labels = dataset.prepare("valid", col_set="label", data_key=DataHandlerLP.DK_L).iloc[:, 0]
+    scores = feature.copy()
+    scores.loc[scores.index.get_level_values("datetime") == "2026-01-09"] *= -1
+    scores.iloc[[0, 2, 4]] = np.nan
+    _, expected_ic = calc_ic(scores, labels)
+    metrics = lgbm.PreparedRankSignalMetrics(labels, scores.index, lgbm.TwoStageConfig()).compute(scores.to_numpy())
+    assert metrics["rank_ic_mean"] == pytest.approx(expected_ic.mean())
+    assert metrics["rank_icir"] == pytest.approx(expected_ic.mean() / expected_ic.std())
+    assert metrics["coverage"] == pytest.approx(105 / 108)
+    assert metrics["nan_ratio"] == pytest.approx(3 / 108)
+    assert metrics["labeled_days"] == 3
+
+
+def test_prefix_predictions_match_native_and_reuse_trees():
+    rng = np.random.default_rng(42)
+    features = rng.normal(size=(64, 4))
+    train = lgb.Dataset(features, label=features[:, 1])
+    booster = lgb.train({"objective": "regression", "min_data_in_leaf": 5, "num_threads": 1, "verbosity": -1},
+                        train, num_boost_round=10)
+    predictor = lgbm.PrefixPredictor(features, {"num_threads": 1}, check_interval=4)
+    native_predict = booster.predict
+    spy = Mock(wraps=native_predict)
+    booster.predict = spy
+    iterations = (2, 4, 6, 9)
+    for iteration in iterations:
+        scores = predictor.predict(booster, iteration, verify=iteration == 9)
+        np.testing.assert_array_equal(scores, native_predict(features, num_iteration=iteration, num_threads=1))
+    leaf_calls = [call.kwargs for call in spy.call_args_list if call.kwargs.get("pred_leaf")]
+    assert [(call["start_iteration"], call["num_iteration"]) for call in leaf_calls] == [(0, 2), (2, 2), (4, 2), (6, 3)]
+    assert [call.kwargs["num_iteration"] for call in spy.call_args_list if not call.kwargs.get("pred_leaf")] == [2, 6, 9]
+
+
+@pytest.mark.parametrize("late_mismatch", [False, True])
+def test_prefix_mismatch_automatically_falls_back_to_native_calibration(monkeypatch, late_mismatch):
+    dataset = _lgbm_data(degenerate=True)
+    model = LGBModel(num_boost_round=8, num_threads=1, min_data_in_leaf=5)
+    options = replace(lgbm.TwoStageConfig(), candidate_step=2, rank_ic_min_rounds=2, min_labeled_days=1)
+    original = lgbm._calibration_candidates
+    native = original(model, dataset, dataset.prepare("valid", col_set="feature").to_numpy(),
+                      lgbm.PreparedRankSignalMetrics(
+                          dataset.prepare("valid", col_set="label", data_key=DataHandlerLP.DK_L).iloc[:, 0],
+                          dataset.prepare("valid", col_set="feature").index, options),
+                      options, None, use_prefix=False)[1]
+    original_leaf_values = lgbm._leaf_values
+    calls = 0
+
+    def wrong_leaf_values(tree):
+        nonlocal calls
+        calls += 1
+        values = original_leaf_values(tree)
+        return values + 1 if calls >= (3 if late_mismatch else 1) else values
+
+    monkeypatch.setattr(lgbm, "_leaf_values", wrong_leaf_values)
+    spy = Mock(wraps=original)
+    monkeypatch.setattr(lgbm, "_calibration_candidates", spy)
+    assert lgbm.calibrate(model, dataset, options) == (native, True)
+    assert [call.kwargs["use_prefix"] for call in spy.call_args_list] == ([True, False] if late_mismatch else [True])

@@ -268,8 +268,8 @@ model_experiment_output_format: |-
 
 quant_promotion_policy: |-
   Base promotion on the supplied current-vs-SOTA comparison. Check that the evaluation samples and training and prediction evidence support the comparison.
-  Require higher aggregate multi-fold net annualized excess return. Weigh aggregate net information ratio and stock-selection utility using cross-sectional Rank IC and Resid Rank IC (Rank IC against risk-neutralized labels).
-  Use per-fold results to diagnose the hypothesis and reject severe single-fold losses or major drawdown deterioration. Do not require every fold or every metric to improve simultaneously.
+  Weigh aggregate multi-fold net information ratio and net annualized excess return consistently across K=20 and K=30 using `portfolio_by_topk` and `k20_30_mean`. Verify stock-selection utility using cross-sectional Rank IC and Resid Rank IC (Rank IC against risk-neutralized labels).
+  Use `annual`, `fold_summary`, `per_fold`, and `factor_diagnostics` when present to diagnose the hypothesis and reject severe regime losses or major drawdown deterioration. Do not require every fold or every metric to improve simultaneously.
   Preserve useful ideas in hypothesis feedback when the tested configuration does not merit promotion.
 
 factor_feedback_generation:

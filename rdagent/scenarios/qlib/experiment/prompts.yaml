@@ -162,9 +162,11 @@ qlib_factor_from_report_rich_style_description : |-
 qlib_factor_experiment_setting: |-
   | Dataset 📊 | Model 🤖    | Factors 🌟       | Data Split  🧮                                   |
   |---------|----------|---------------|-------------------------------------------------|
-  | CSI300 | LightGBM (3-seed rank average) or SOTA PyTorch NN (1 seed) | Alpha158 Plus | R3: 3-year rolling train + 1-year validation per fold <br> Test F1: 2022-03-01..2023-08-31 <br> F2: 2023-09-01..2025-02-27 <br> F3: 2025-02-28..2026-09-10 |
+  | CSI300 | LightGBM (3-seed rank average) or SOTA PyTorch NN (1 seed) | Alpha158 Plus | S5: 3-year rolling window with 2 years of training and 1 year of validation, with label-horizon purge gaps. 19 contiguous test folds of 60 trading days (22 in the last fold), spanning 2022-03-01..2026-09-10. |
 
-  Label & Strategy: 2-trading-session forward return `Ref($close, -2) / Ref($open, -1) - 1` (day t+1 open to day t+2 close; risk-neutralized in training via `CSRiskNeutralizeLabel`, raw label in evaluation); `TopkDropoutStrategy(topk=20, n_drop=2)` executed at next open (`open_cost=0.0005`, `close_cost=0.0010`).
+  LightGBM calibrates its boosting budget on smoothed validation Rank IC, then refits a fresh model on the full training-through-validation window before scoring each test fold.
+
+  Label & Strategy: 2-trading-session forward return `Ref($close, -2) / Ref($open, -1) - 1` (day t+1 open to day t+2 close; risk-neutralized in training via `CSRiskNeutralizeLabel`, raw label in evaluation); evaluate net performance with `TopkDropoutStrategy` at both Top20 and Top30 with `n_drop=2`, trading at the next open (`open_cost=0.0005`, `close_cost=0.0010`).
 
 
 qlib_model_background: |-
@@ -260,6 +262,8 @@ qlib_model_rich_style_description: |-
 qlib_model_experiment_setting: |-
   | Dataset 📊 | Model 🤖    | Factors 🌟       | Data Split  🧮                                   |
   |---------|----------|---------------|-------------------------------------------------|
-  | CSI300 | RDAgent-dev PyTorch NN (1 seed), LightGBM baseline (3-seed rank average) | Alpha158 or Alpha158 Plus | R3: 3-year rolling train + 1-year validation per fold <br> Test F1: 2022-03-01..2023-08-31 <br> F2: 2023-09-01..2025-02-27 <br> F3: 2025-02-28..2026-09-10 |
+  | CSI300 | RDAgent-dev PyTorch NN (1 seed), LightGBM baseline (3-seed rank average) | Alpha158 or Alpha158 Plus | S5: 3-year rolling window with 2 years of training and 1 year of validation, with label-horizon purge gaps. 19 contiguous test folds of 60 trading days (22 in the last fold), spanning 2022-03-01..2026-09-10. |
 
-  Label & Strategy: 2-trading-session forward return `Ref($close, -2) / Ref($open, -1) - 1` (day t+1 open to day t+2 close; risk-neutralized in training via `CSRiskNeutralizeLabel`, raw label in evaluation); `TopkDropoutStrategy(topk=20, n_drop=2)` executed at next open (`open_cost=0.0005`, `close_cost=0.0010`).
+  LightGBM calibrates its boosting budget on smoothed validation Rank IC, then refits a fresh model on the full training-through-validation window before scoring each test fold.
+
+  Label & Strategy: 2-trading-session forward return `Ref($close, -2) / Ref($open, -1) - 1` (day t+1 open to day t+2 close; risk-neutralized in training via `CSRiskNeutralizeLabel`, raw label in evaluation); evaluate net performance with `TopkDropoutStrategy` at both Top20 and Top30 with `n_drop=2`, trading at the next open (`open_cost=0.0005`, `close_cost=0.0010`).

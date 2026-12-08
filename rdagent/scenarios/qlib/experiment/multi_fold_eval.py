@@ -10,24 +10,31 @@ import sys
 from copy import deepcopy
 from datetime import date
 from pathlib import Path
+from statistics import median
 from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
 import qlib
+from qlib.backtest import backtest
 from qlib.config import C
+from qlib.contrib.data.loader import Alpha158DL
 from qlib.contrib.eva.alpha import calc_ic
 from qlib.contrib.evaluate import risk_analysis
 from qlib.data import D
 from qlib.data.dataset.handler import DataHandlerLP
-from qlib.data.dataset.loader import DataLoader
+from qlib.data.dataset.loader import DataLoader, StaticDataLoader
 from qlib.log import get_module_logger
 from qlib.model.trainer import _log_task_info
 from qlib.utils import auto_filter_kwargs, get_callable_kwargs, init_instance_by_config
+from qlib.utils.data import deepcopy_basic_type
 from qlib.workflow import R
 from qlib.workflow.cli import render_template, sys_config
-from qlib.workflow.record_temp import SignalRecord
+from qlib.workflow.record_temp import PortAnaRecord, SignalRecord
 from ruamel.yaml import YAML
+
+from rdagent.scenarios.qlib.experiment import lightgbm_two_stage
+from rdagent.scenarios.qlib.experiment.rank_diagnostics import topk_label_diagnostic
 
 _SEGMENTS = ("train", "valid", "test")
 _INDEX_NAMES = ["datetime", "instrument"]
@@ -70,6 +77,28 @@ def _parse_multi_fold(spec: dict) -> tuple[list[dict], list[int]]:
         folds.append(fold)
         names.add(name)
     return folds, seeds
+
+
+def _parse_eval_topks(spec: dict) -> list[int] | None:
+    topks = spec.get("eval_topks")
+    if topks is not None and (
+        not isinstance(topks, list)
+        or not topks
+        or any(type(k) is not int or k <= 0 for k in topks)
+        or len(set(topks)) != len(topks)
+    ):
+        raise ValueError("multi_fold.eval_topks must be a non-empty list of distinct positive integers")
+    return topks
+
+
+def _parse_two_stage(spec: dict) -> lightgbm_two_stage.TwoStageConfig:
+    options = spec.get("two_stage", {})
+    if not isinstance(options, dict):
+        raise ValueError("multi_fold.two_stage must be a mapping")
+    try:
+        return lightgbm_two_stage.TwoStageConfig(**options)
+    except TypeError as exc:
+        raise ValueError(f"Invalid multi_fold.two_stage options: {exc}") from exc
 
 
 def _init_qlib(config: dict) -> None:
@@ -117,7 +146,7 @@ def _fold_dataset(dataset_config: dict, raw: pd.DataFrame, fold: dict):
                     fit_start_time=fold["train"][0], fit_end_time=fold["train"][1]
                 )
     dataset_kwargs["handler"] = DataHandlerLP(**handler_kwargs)
-    dataset_kwargs["segments"] = {segment: fold[segment] for segment in _SEGMENTS}
+    dataset_kwargs["segments"] = {segment: fold[segment] for segment in _SEGMENTS if segment in fold}
     return init_instance_by_config(dataset_config, default_module="qlib.data.dataset")
 
 
@@ -188,6 +217,24 @@ def _portfolio_metrics(report: pd.DataFrame) -> dict:
     }
 
 
+def _fold_summary(per_fold: dict) -> dict:
+    returns = {
+        name: metrics["ann_excess_return_with_cost"]
+        for name, metrics in per_fold.items()
+        if metrics["ann_excess_return_with_cost"] is not None
+    }
+    worst = min(returns, key=returns.__getitem__) if returns else None
+    resid_ics = [metrics["resid_rank_ic"] for metrics in per_fold.values()]
+    return {
+        "fold_count": len(per_fold),
+        "positive_net_excess_folds": sum(value > 0 for value in returns.values()),
+        "positive_resid_rank_ic_folds": sum(value is not None and value > 0 for value in resid_ics),
+        "median_fold_ann_excess": _finite_number(median(returns.values())) if returns else None,
+        "worst_fold_name": worst,
+        "worst_fold_ann_excess": returns.get(worst),
+    }
+
+
 def _summary(
     folds: list[dict],
     seeds: list[int],
@@ -208,17 +255,24 @@ def _summary(
         raise ValueError("Portfolio report must have unique execution dates")
     report = report.sort_index()
 
+    def window_metrics(signals: pd.DatetimeIndex, trades: pd.Series) -> dict:
+        return {
+            "test_dates": len(signals),
+            "report_dates": int(trades.isin(report.index).sum()),
+            **_rank_ic_metrics(rank_ic.reindex(signals)),
+            **_rank_ic_metrics(resid_rank_ic.reindex(signals), "resid_"),
+            **_portfolio_metrics(report.reindex(trades)),
+        }
+
     per_fold = {}
     for fold in folds:
-        start, end = fold["test"]
-        dates = execution_dates.loc[start:end]
-        per_fold[fold["name"]] = {
-            "test_dates": len(dates),  # Number of distinct out-of-sample signal dates.
-            "report_dates": int(dates.isin(report.index).sum()),
-            **_rank_ic_metrics(rank_ic.loc[start:end]),
-            **_rank_ic_metrics(resid_rank_ic.loc[start:end], "resid_"),
-            **_portfolio_metrics(report.reindex(dates)),
-        }
+        dates = execution_dates.loc[slice(*fold["test"])]
+        per_fold[fold["name"]] = window_metrics(dates.index, dates)
+    trade_years = execution_dates.dt.year
+    annual = {
+        str(year): window_metrics(signal_dates[signal_dates.year == year], execution_dates[trade_years == year])
+        for year in sorted(set(signal_dates.year) | set(trade_years))
+    }
     return {
         "folds": folds,
         "seeds": seeds,
@@ -226,15 +280,74 @@ def _summary(
             **_rank_ic_metrics(rank_ic),
             **_rank_ic_metrics(resid_rank_ic, "resid_"),
             **_portfolio_metrics(report),
+            "fold_summary": _fold_summary(per_fold),
         },
         "per_fold": per_fold,
+        "annual": annual,
     }
+
+
+def _portfolio_by_topk(record: PortAnaRecord, eval_topks: list[int], scores: pd.DataFrame, report: pd.DataFrame) -> dict:
+    strategy = record.strategy_config
+    primary = strategy["kwargs"]["topk"]
+    metrics = {str(primary): _portfolio_metrics(report)}
+    for k in eval_topks:
+        if k != primary:
+            alternate_strategy = deepcopy_basic_type(strategy)
+            alternate_strategy["kwargs"].update(topk=k, signal=scores)
+            portfolios, _ = backtest(
+                strategy=alternate_strategy,
+                executor=deepcopy_basic_type(record.executor_config),
+                **deepcopy_basic_type(record.backtest_config),
+            )
+            metrics[str(k)] = _portfolio_metrics(portfolios["1day"][0])
+    return metrics
+
+
+def _dynamic_factor_names(loader, raw: pd.DataFrame) -> list:
+    children = getattr(loader, "data_loader_l", ())
+    static_loaders = [child for child in (loader, *children) if isinstance(child, StaticDataLoader)]
+    if not static_loaders:
+        return []
+    static_features = {name for child in static_loaders for group, name in child.load().columns if group == "feature"}
+    static_features.difference_update(Alpha158DL.get_feature_config()[1])
+    return [name for name in raw["feature"].columns if name in static_features]
+
+
+def _factor_diagnostics(
+    raw: pd.DataFrame, names: list, labels: pd.Series, residuals: pd.Series, importances: list[pd.DataFrame],
+) -> dict:
+    if importances:
+        mean_importance = pd.concat(importances).groupby(level=0, sort=False).mean()
+        # Break equal gain shares in training column order across all features.
+        gain_ranks = mean_importance["gain"].rank(ascending=False, method="first")
+    diagnostics = {}
+    for name in names:
+        factor = raw[("feature", name)].reindex(labels.index).to_numpy(dtype=float, na_value=np.nan)
+        finite = np.isfinite(factor)
+        values = pd.Series(np.where(finite, factor, np.nan), index=labels.index)
+        _, resid_ic = calc_ic(values, residuals)
+        top_excess = topk_label_diagnostic(values, labels, 20)["excess_label"]
+        has_importance = bool(importances) and name in mean_importance.index
+        gain_rank = _finite_number(gain_ranks.loc[name]) if has_importance else None
+        diagnostics[str(name)] = {
+            "finite_fraction": float(finite.mean()),
+            "nonzero_finite_fraction": float((finite & (factor != 0)).mean()),
+            "standalone_resid_rank_ic": _finite_number(resid_ic.mean()),
+            "standalone_top20_excess_bps": _finite_number(top_excess.mean() * 10_000),
+            "lgbm_gain_share": _finite_number(mean_importance.loc[name, "gain"]) if has_importance else None,
+            "lgbm_split_share": _finite_number(mean_importance.loc[name, "split"]) if has_importance else None,
+            "lgbm_gain_rank": int(gain_rank) if gain_rank is not None else None,
+        }
+    return diagnostics
 
 
 def evaluate(config_path: str):
     config = YAML(typ="safe", pure=True).load(render_template(config_path))
     sys_config(config, config_path)
-    folds, seeds = _parse_multi_fold(config.get("multi_fold"))
+    spec = config.get("multi_fold")
+    folds, seeds = _parse_multi_fold(spec)
+    eval_topks, two_stage = _parse_eval_topks(spec), _parse_two_stage(spec)
     _init_qlib(config)
     logger = get_module_logger("multi_fold_eval")
 
@@ -244,24 +357,46 @@ def evaluate(config_path: str):
     data_range = {**config.get("data_handler_config", {}), **handler}
     loader = init_instance_by_config(handler["data_loader"], default_module="qlib.data.dataset.loader")
     raw = _ordered_panel(loader.load(data_range["instruments"], data_range["start_time"], data_range["end_time"]))
+    factor_names = _dynamic_factor_names(loader, raw)
+    del loader
 
     with R.start(experiment_name=config.get("experiment_name", "workflow")):
         _log_task_info(task)
         recorder = R.get_recorder()
         fold_scores, fold_labels, fold_residuals = [], [], []
+        rounds, fallback_count, importances = [], 0, []
         for fold in folds:
             dataset = _fold_dataset(dataset_config, raw, fold)
+            deployment = None
+            training_columns = None
             seed_scores = []
             for seed in seeds:
                 model = _seeded_model(task["model"], seed)
                 # Use QLib's logging stream to keep the marker ordered with training output.
                 logger.info(f"Multi-fold run: fold={fold['name']}; seed={seed}")
-                if "reweighter" in task:
+                is_lgbm = type(model).__name__ == "LGBModel"
+                prediction_dataset = dataset
+                if two_stage.enabled and is_lgbm:
+                    budget, used_fallback = lightgbm_two_stage.calibrate(model, dataset, two_stage, task.get("reweighter"))
+                    rounds.append(budget)
+                    fallback_count += used_fallback
+                    if deployment is None:
+                        deploy_fold = {"train": [fold["train"][0], fold["valid"][1]], "test": fold["test"]}
+                        deployment = _fold_dataset(dataset_config, raw, deploy_fold)
+                    model = _seeded_model(lightgbm_two_stage.final_refit_config(task["model"], budget), seed)
+                    fit_kwargs = {"reweighter": task["reweighter"]} if "reweighter" in task else {}
+                    model.fit(deployment, num_boost_round=budget, early_stopping_rounds=0, **fit_kwargs)
+                    prediction_dataset = deployment
+                elif "reweighter" in task:
                     auto_filter_kwargs(model.fit)(dataset, reweighter=task["reweighter"])
                 else:
                     model.fit(dataset)
+                if is_lgbm and (two_stage.enabled or factor_names):
+                    if training_columns is None:
+                        training_columns = prediction_dataset.prepare("train", col_set="feature").columns
+                    importances.append(lightgbm_two_stage.feature_importance(model, training_columns))
                 # QLib models use the test segment by default. GeneralPTNN has no segment keyword.
-                prediction = _ordered_panel(_single_column(model.predict(dataset), "score"))
+                prediction = _ordered_panel(_single_column(model.predict(prediction_dataset), "score"))
                 if np.isinf(prediction.to_numpy(dtype=float, na_value=np.nan)).any():
                     raise ValueError(f"Fold {fold['name']} seed {seed} produced infinite predictions")
                 if not prediction.notna().any():
@@ -271,11 +406,12 @@ def evaluate(config_path: str):
             labels = _single_column(SignalRecord.generate_label(dataset), "label")
             if scores.empty or not scores.index.isin(labels.index).all():
                 raise ValueError(f"Fold {fold['name']} predictions must belong to its raw test sample")
+            # Use the same fold-local evaluation labels for both LightGBM and GeneralPTNN.
             residuals = dataset.handler.fetch(slice(*fold["test"]), col_set="label", data_key=DataHandlerLP.DK_L)
             fold_scores.append(scores)
             fold_labels.append(labels.reindex(scores.index))
             fold_residuals.append(_single_column(residuals, "label").reindex(scores.index))
-            del dataset, model
+            del dataset, deployment, prediction_dataset, model
             gc.collect()
             torch = sys.modules.get("torch")
             if torch is not None and torch.cuda.is_available():
@@ -286,16 +422,42 @@ def evaluate(config_path: str):
         )
         if not scores.index.equals(labels.index) or not scores.index.equals(residuals.index):
             raise ValueError("Stitched prediction and label indices differ")
-        recorder.save_objects(**{"pred.pkl": scores.to_frame(), "label.pkl": labels.to_frame()})
+        predictions = scores.to_frame()
+        recorder.save_objects(**{"pred.pkl": predictions, "label.pkl": labels.to_frame()})
 
         records = task.get("record", [])
+        portfolio_record = None
         for record in [records] if isinstance(records, dict) else records:
             record_type, kwargs = get_callable_kwargs(deepcopy(record), default_module="qlib.workflow.record_temp")
             if record_type is not SignalRecord:
-                record_type(recorder=recorder, **kwargs).generate()
+                instance = record_type(recorder=recorder, **kwargs)
+                instance.generate()
+                if isinstance(instance, PortAnaRecord):
+                    portfolio_record = instance
 
         report = recorder.load_object(_PORTFOLIO_REPORT)
         summary = _summary(folds, seeds, scores, labels, residuals, report)
+        if eval_topks is not None:
+            if portfolio_record is None:
+                raise ValueError("multi_fold.eval_topks requires a portfolio analysis record")
+            by_topk = _portfolio_by_topk(portfolio_record, eval_topks, predictions, report)
+            summary["overall"]["portfolio_by_topk"] = by_topk
+            if {"20", "30"} <= by_topk.keys():
+                summary["overall"]["k20_30_mean"] = {
+                    key: _finite_number(np.mean([by_topk["20"][key], by_topk["30"][key]]))
+                    if by_topk["20"][key] is not None and by_topk["30"][key] is not None else None
+                    for key in by_topk["20"]
+                }
+        if rounds:
+            summary["overall"]["lgbm_two_stage"] = {
+                "median_num_boost_round": median(rounds),
+                "min_num_boost_round": min(rounds),
+                "max_num_boost_round": max(rounds),
+                "fallback_count": fallback_count,
+                "total_fits": len(rounds),
+            }
+        if factor_names:
+            summary["factor_diagnostics"] = _factor_diagnostics(raw, factor_names, labels, residuals, importances)
         with TemporaryDirectory() as directory:
             path = Path(directory) / "multi_fold_summary.json"
             path.write_text(json.dumps(summary, allow_nan=False, indent=2), encoding="utf-8")
