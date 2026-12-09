@@ -8,6 +8,7 @@ from rdagent.components.coder.CoSTEER.evaluators import CoSTEERMultiFeedback
 from rdagent.components.coder.factor_coder.factor import FactorTask
 from rdagent.core.conf import RD_AGENT_SETTINGS
 from rdagent.scenarios.qlib.developer import factor_runner as factor_runner_module
+from rdagent.scenarios.qlib.developer import model_runner as model_runner_module
 from rdagent.scenarios.qlib.developer.factor_runner import QlibFactorRunner
 from rdagent.scenarios.qlib.developer.model_runner import QlibModelRunner
 from rdagent.scenarios.qlib.experiment.factor_experiment import QlibFactorExperiment
@@ -79,6 +80,36 @@ def test_factor_deduplication_keeps_undefined_correlations() -> None:
 def test_qlib_runners_do_not_cache_whole_experiment_results() -> None:
     assert not hasattr(QlibFactorRunner.develop, "__wrapped__")
     assert not hasattr(QlibModelRunner.develop, "__wrapped__")
+
+
+@pytest.mark.parametrize("base_count", [59, 158])
+def test_model_runner_sizes_combined_features_from_workspace_loader(monkeypatch, tmp_path, base_count):
+    monkeypatch.setattr(RD_AGENT_SETTINGS, "workspace_path", tmp_path / "workspaces")
+    accepted = QlibFactorExperiment(sub_tasks=[])
+    accepted.result = pd.Series({"IC": 0.03})
+    task = ModelTask(
+        name="model", description="test", architecture="test",
+        hyperparameters={}, training_hyperparameters={}, model_type="Tabular",
+    )
+    candidate = QlibModelExperiment(sub_tasks=[task], based_experiments=[accepted])
+    candidate.sub_workspace_list = [SimpleNamespace(file_dict={"model.py": "model code"})]
+    workspace = candidate.experiment_workspace
+    workspace.execute = Mock(return_value=(pd.Series({"IC": 0.04}), "ok"))
+    name = "conf_sota_factors_model.yaml"
+    path = workspace.workspace_path / name
+    if base_count == 158:
+        path.write_text(path.read_text().replace(
+            "rdagent.scenarios.qlib.experiment.feature_processors.Alpha158CoreDL", "qlib.contrib.data.loader.Alpha158DL"
+        ))
+    monkeypatch.setattr(
+        model_runner_module, "process_factor_data", lambda _: _factor_frame("accepted", ["2026-01-05"], [1.0]),
+    )
+
+    QlibModelRunner(SimpleNamespace()).develop(candidate)
+
+    kwargs = workspace.execute.call_args.kwargs
+    assert kwargs["qlib_config_name"] == name
+    assert kwargs["run_env"]["num_features"] == str(base_count + 1)
 
 
 def test_model_runner_forwards_supported_training_hyperparameters() -> None:
@@ -192,7 +223,8 @@ def test_factor_runner_keeps_only_partially_deduplicated_factor_state(monkeypatc
     assert [feedback.name for feedback in candidate.prop_dev_feedback] == ["novel"]
 
 
-def test_factor_runner_reuses_sota_model_training_config_and_adapter(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("base_count", [59, 158])
+def test_factor_runner_reuses_sota_model_training_config_and_adapter(monkeypatch, tmp_path, base_count) -> None:
     monkeypatch.setattr(RD_AGENT_SETTINGS, "workspace_path", tmp_path / "workspaces")
     accepted_factor = QlibFactorExperiment(sub_tasks=[])
     accepted_factor.result = pd.Series({"IC": 0.02})
@@ -239,19 +271,24 @@ def test_factor_runner_reuses_sota_model_training_config_and_adapter(monkeypatch
     candidate.experiment_workspace.execute = Mock(return_value=(pd.Series({"IC": 0.04}), "ok"))
     config_name = "conf_combined_factors_sota_model.yaml"
     config_path = candidate.experiment_workspace.workspace_path / config_name
-    config_path.write_text(config_path.read_text().replace("market: &market csi300", "market: &market csi500"))
+    config_text = config_path.read_text().replace("market: &market csi300", "market: &market csi500")
+    if base_count == 158:
+        config_text = config_text.replace(
+            "rdagent.scenarios.qlib.experiment.feature_processors.Alpha158CoreDL", "qlib.contrib.data.loader.Alpha158DL"
+        )
+    config_path.write_text(config_text)
 
     runner.develop(candidate)
 
     factor_runner_module._alpha158_reference.assert_called_once()
-    assert factor_runner_module._alpha158_reference.call_args.args[1:] == ("csi500", "2017-09-04", "2026-09-14")
+    assert factor_runner_module._alpha158_reference.call_args.args[1:4] == ("csi500", "2017-09-04", "2026-09-14")
     injected_names = [set(call.kwargs) for call in candidate.experiment_workspace.inject_files.call_args_list]
     assert {"model.py"} in injected_names
     assert {"rdagent_general_ptnn.py"} in injected_names
     execute_kwargs = candidate.experiment_workspace.execute.call_args.kwargs
     assert execute_kwargs["qlib_config_name"] == config_name
     run_env = execute_kwargs["run_env"]
-    assert run_env["num_features"] == str(RD_AGENT_SETTINGS.initial_fator_library_size + 1)
+    assert run_env["num_features"] == str(base_count + 1)
     assert run_env["optimizer"] == "adamw"
     assert run_env["loss"] == "tail_listnet"
     assert run_env["loss_temperature"] == "0.8"

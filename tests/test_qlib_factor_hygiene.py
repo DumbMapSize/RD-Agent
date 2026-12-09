@@ -12,6 +12,7 @@ from rdagent.core.conf import RD_AGENT_SETTINGS
 from rdagent.core.exception import FactorEmptyError
 from rdagent.scenarios.qlib.developer import factor_runner as factors
 from rdagent.scenarios.qlib.experiment.factor_experiment import QlibFactorExperiment
+from rdagent.scenarios.qlib.experiment.feature_processors import Alpha158CoreDL
 
 
 @pytest.fixture
@@ -117,7 +118,8 @@ def test_daily_correlations_use_pairwise_complete_rows(library):
     np.testing.assert_allclose(factors._daily_mean_abs_corr(new, refs), expected, atol=1e-12)
 
 
-def test_alpha158_reference_uses_workspace_and_caches(monkeypatch, tmp_path, library):
+@pytest.mark.parametrize("loader_class,count", [(Alpha158CoreDL, 59), (Alpha158DL, 158)])
+def test_alpha158_reference_uses_workspace_and_caches(monkeypatch, tmp_path, library, loader_class, count):
     import qlib
 
     _, _, alpha = library
@@ -126,19 +128,30 @@ def test_alpha158_reference_uses_workspace_and_caches(monkeypatch, tmp_path, lib
         "qlib_init": {"provider_uri": str(tmp_path), "region": "cn"},
         "data_handler_config": {"start_time": "2021-02-01", "end_time": "2026-09-14", "instruments": "csi500"},
     }
+    config["data_handler_config"]["data_loader"] = {
+        "class": "NestedDataLoader",
+        "kwargs": {"dataloader_l": [{"class": f"{loader_class.__module__}.{loader_class.__name__}"}]},
+    }
     path = tmp_path / "conf_combined_factors.yaml"
     path.write_text(yaml.safe_dump(config))
     exp = SimpleNamespace(experiment_workspace=SimpleNamespace(workspace_path=tmp_path))
     init = Mock()
-    load = Mock(return_value=pd.concat({"feature": alpha}, axis=1))
+    def load_features(loader, **kwargs):
+        assert type(loader) is loader_class
+        names = loader.fields["feature"][1]
+        return pd.concat({"feature": pd.DataFrame(0.0, index=alpha.index, columns=names)}, axis=1)
+
+    load = Mock(side_effect=load_features)
     monkeypatch.setattr(qlib, "init", init)
-    monkeypatch.setattr(Alpha158DL, "load", load)
+    monkeypatch.setattr(Alpha158DL, "load", lambda loader, **kwargs: load(loader, **kwargs))
     factors._alpha158_reference.cache_clear()
     try:
         first = factors._load_alpha158_reference(exp)
-        pd.testing.assert_frame_equal(first, alpha)
+        assert first.columns.tolist() == loader_class.get_feature_config()[1]
+        assert len(first.columns) == count
         assert factors._load_alpha158_reference(exp) is first
-        load.assert_called_once_with(instruments="csi500", start_time="2021-02-01", end_time="2026-09-14")
+        assert load.call_count == 1
+        assert load.call_args.kwargs == dict(instruments="csi500", start_time="2021-02-01", end_time="2026-09-14")
         init.assert_called_once_with(provider_uri=str(tmp_path), region="cn", expression_cache=None, dataset_cache=None)
         load.side_effect = FileNotFoundError("missing QLib data")
         config["data_handler_config"]["start_time"] = "2022-03-01"

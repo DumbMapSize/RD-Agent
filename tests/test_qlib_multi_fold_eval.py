@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 import yaml
 from mlflow.tracking import MlflowClient
+from qlib.contrib.data.loader import Alpha158DL
 from qlib.contrib.eva.alpha import calc_ic
 from qlib.contrib.evaluate import risk_analysis
 from qlib.contrib.model.gbdt import LGBModel
@@ -28,6 +29,7 @@ from qlib.workflow.recorder import MLflowRecorder
 from rdagent.scenarios.qlib.developer.feedback import _comparison_evidence, _experiment_evidence
 from rdagent.scenarios.qlib.experiment import lightgbm_two_stage as lgbm
 from rdagent.scenarios.qlib.experiment import multi_fold_eval as multi, workspace
+from rdagent.scenarios.qlib.experiment.feature_processors import Alpha158CoreDL
 from rdagent.utils.env import EnvResult
 
 FOLDS = [
@@ -531,6 +533,18 @@ def test_annual_summary_groups_signals_and_trades_by_their_calendar_year(monkeyp
     json.dumps(summary, allow_nan=False)
 
 
+@pytest.mark.parametrize("base_loader,expected", [
+    (Alpha158DL(), ["dynamic"]),
+    (Alpha158CoreDL(), ["dynamic", "OPEN0"]),
+    (None, ["dynamic", "OPEN0", "ROC5"]),
+])
+def test_dynamic_factor_names_subtract_the_active_base(base_loader, expected):
+    raw = pd.DataFrame({("feature", name): [0.0] for name in ("dynamic", "OPEN0", "ROC5")})
+    static = StaticDataLoader(raw)
+    loader = SimpleNamespace(data_loader_l=[base_loader, static]) if base_loader else static
+    assert multi._dynamic_factor_names(loader, raw) == expected
+
+
 def test_dynamic_factor_diagnostics_use_raw_coverage_fractional_ties_and_positional_importance():
     date = pd.Timestamp("2026-09-10")
     index = pd.MultiIndex.from_product([[date, date + pd.Timedelta(days=1)], range(24)],
@@ -538,9 +552,6 @@ def test_dynamic_factor_diagnostics_use_raw_coverage_fractional_ties_and_positio
     data = [0, 1, 1, 1, *range(4, 22), np.nan, np.inf]
     raw = pd.DataFrame({("feature", "risk"): 1., ("feature", "dynamic"): data + [999] * 24,
                         ("feature", "OPEN0"): 0.}, index=index)
-    static = StaticDataLoader(raw[[("feature", "dynamic"), ("feature", "OPEN0")]])
-    loader = SimpleNamespace(data_loader_l=[static])
-    assert multi._dynamic_factor_names(loader, raw) == ["dynamic"]
     labels = pd.Series(np.arange(24) / 10_000, index=index[:24])
     residuals = -labels
     columns = raw["feature"].columns

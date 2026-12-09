@@ -1,20 +1,23 @@
-import os
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import yaml
-from jinja2 import Template, TemplateError
+from jinja2 import TemplateError
 
 from rdagent.components.runner import CachedRunner
-from rdagent.core.conf import RD_AGENT_SETTINGS
 from rdagent.core.exception import FactorEmptyError
 from rdagent.log import rdagent_logger as logger
 from rdagent.scenarios.qlib.developer.utils import process_factor_data
 from rdagent.scenarios.qlib.experiment.factor_experiment import QlibFactorExperiment
 from rdagent.scenarios.qlib.experiment.model_experiment import QlibModelExperiment
 from rdagent.scenarios.qlib.experiment.model_training import build_model_run_env, inject_model_training_adapter
+from rdagent.scenarios.qlib.experiment.workspace import (
+    alpha158_base_feature_count,
+    alpha158_loader_config,
+    read_workspace_qrun_config,
+)
 
 DIRNAME = Path(__file__).absolute().resolve().parent
 DIRNAME_local = Path.cwd()
@@ -38,29 +41,36 @@ _MAX_CORRELATION = 0.95
 
 
 @lru_cache(maxsize=1)
-def _alpha158_reference(init_config: str, market: str, start: str, end: str) -> pd.DataFrame:
+def _alpha158_reference(
+    init_config: str, market: str, start: str, end: str, loader_config: str | None = None
+) -> pd.DataFrame:
     import qlib
-    from qlib.contrib.data.loader import Alpha158DL
+    from qlib.utils import init_instance_by_config
 
     kwargs = yaml.safe_load(init_config)
     qlib.init(**{**kwargs, "expression_cache": None, "dataset_cache": None})
-    return Alpha158DL().load(instruments=market, start_time=start, end_time=end)["feature"]
+    loader = init_instance_by_config(
+        yaml.safe_load(loader_config) if loader_config is not None else {"class": "Alpha158DL"},
+        default_module="qlib.contrib.data.loader",
+    )
+    return loader.load(instruments=market, start_time=start, end_time=end)["feature"]
 
 
 def _load_alpha158_reference(
     exp: QlibFactorExperiment, config_name: str = "conf_combined_factors.yaml", run_env: dict | None = None
 ) -> pd.DataFrame | None:
     workspace = exp.experiment_workspace
-    config_path = workspace.workspace_path / config_name
     try:
-        if config_path.exists():
-            config_text = config_path.read_text(encoding="utf-8")
-        else:
-            config_text = getattr(workspace, "file_dict", {}).get(config_path.name)
-        if config_text is None:
+        config = read_workspace_qrun_config(workspace, config_name, run_env)
+        if not config:
             return None
-        config = yaml.safe_load(Template(config_text).render({**os.environ, **(run_env or {})}))
         data = config["data_handler_config"]
+        loader = alpha158_loader_config(data)
+        if loader is not None:
+            # Hygiene only needs the raw feature group.
+            kwargs = dict(loader.get("kwargs", {}))
+            kwargs["config"] = {key: value for key, value in kwargs.get("config", {}).items() if key == "feature"}
+            loader = {**loader, "kwargs": kwargs}
         qlib_init = config["qlib_init"]
         provider = getattr(workspace, "provider", None)
         if provider is not None:
@@ -70,6 +80,7 @@ def _load_alpha158_reference(
             data.get("instruments") or config["market"],
             str(data["start_time"]),
             str(data["end_time"]),
+            *([yaml.safe_dump(loader, sort_keys=True)] if loader is not None else []),
         )
     except (ImportError, OSError, KeyError, RuntimeError, TypeError, ValueError, TemplateError, yaml.YAMLError) as exc:
         logger.warning(f"Alpha158 reference unavailable: {exc}")
@@ -284,7 +295,6 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
             combined_factors = combined_factors.loc[:, ~combined_factors.columns.duplicated(keep="last")]
             new_columns = pd.MultiIndex.from_product([["feature"], combined_factors.columns])
             combined_factors.columns = new_columns
-            num_features = RD_AGENT_SETTINGS.initial_fator_library_size + len(combined_factors.columns)
             logger.info(f"Factor data processing completed.")
 
             # Due to the rdagent and qlib docker image in the numpy version of the difference,
@@ -301,7 +311,8 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
                     **{"model.py": sota_model_exp.sub_workspace_list[0].file_dict["model.py"]}
                 )
                 inject_model_training_adapter(exp.experiment_workspace)
-                run_env["num_features"] = str(num_features)
+                base_count = alpha158_base_feature_count(exp.experiment_workspace, config_name, run_env)
+                run_env["num_features"] = str(base_count + len(combined_factors.columns))
                 result, stdout = exp.experiment_workspace.execute(qlib_config_name=config_name, run_env=run_env)
             else:
                 result, stdout = exp.experiment_workspace.execute(qlib_config_name=config_name)

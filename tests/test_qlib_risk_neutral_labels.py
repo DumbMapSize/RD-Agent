@@ -1,10 +1,12 @@
 import pickle
 from itertools import product
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
 import pytest
+from qlib.contrib.data.loader import Alpha158DL
 
 from rdagent.scenarios.qlib.experiment import feature_processors
 from rdagent.scenarios.qlib.experiment.feature_processors import CSRiskNeutralizeLabel
@@ -82,7 +84,7 @@ def test_risk_neutralizer_clips_and_handles_sparse_or_constant_labels():
     sparse = _frame("2025-01-07", [np.nan, 1.0])
     frame = pd.concat([with_outlier, small, constant, sparse])
 
-    labels = CSRiskNeutralizeLabel(liquidity_expr=None)(frame)[LABEL]
+    labels = CSRiskNeutralizeLabel(risk_features=(), liquidity_expr=None)(frame)[LABEL]
 
     assert labels.dropna().abs().max() == 3.0
     np.testing.assert_array_equal(labels.loc["2025-01-03"], [-1.0, 1.0, np.nan])
@@ -104,6 +106,35 @@ def test_risk_neutralizer_uses_missing_exposure_for_empty_liquidity(monkeypatch)
     np.testing.assert_allclose(processor(frame)[LABEL], residual, atol=1e-12)
 
 
+def test_risk_neutralizer_batches_absent_columns_and_prefers_in_memory_values(monkeypatch):
+    risks = np.array(list(product([-1.0, 1.0], repeat=3)))
+    frame = _frame("2025-01-02", np.arange(len(risks)), risks)
+    frame = frame.drop(columns=RISK_COLUMNS[1:]).iloc[::-1]
+    exprs, names = Alpha158DL.get_feature_config()
+    by_name = dict(zip(names, exprs, strict=True))
+    processor = CSRiskNeutralizeLabel(
+        risk_features=("STD60", "STD20", "BETA60", "custom"),
+        risk_exprs={"STD60": "$open", "custom": "$close"},
+    )
+    expected_exprs = [by_name["STD20"], by_name["BETA60"], "$close", processor.liquidity_expr]
+    fetched = pd.DataFrame(
+        np.column_stack((risks[::-1, 1:], np.arange(len(risks)), np.ones(len(risks)))),
+        index=frame.index.swaplevel(), columns=expected_exprs,
+    )
+    features = Mock(return_value=fetched.iloc[::-1])
+    monkeypatch.setattr(feature_processors, "D", SimpleNamespace(features=features))
+
+    actual = processor._risk_values(frame)
+
+    np.testing.assert_array_equal(actual, np.column_stack((risks[::-1, 0], fetched)))
+    features.assert_called_once_with(
+        frame.index.get_level_values("instrument").tolist(), expected_exprs,
+        start_time=pd.Timestamp("2025-01-02"), end_time=pd.Timestamp("2025-01-02"),
+    )
+    with pytest.raises(ValueError, match="missing_custom.*risk_exprs"):
+        CSRiskNeutralizeLabel(risk_features=("missing_custom",), liquidity_expr=None)(frame)
+
+
 @pytest.mark.parametrize("swap_input_levels", [False, True])
 def test_risk_neutralizer_aligns_liquidity_and_isolates_trading_dates(monkeypatch, swap_input_levels):
     liquidity, residual = np.array(list(product([-1.0, 1.0], repeat=2)) * 4).T
@@ -113,7 +144,7 @@ def test_risk_neutralizer_aligns_liquidity_and_isolates_trading_dates(monkeypatc
     if swap_input_levels:
         frame = frame.swaplevel()
 
-    processor = CSRiskNeutralizeLabel()
+    processor = CSRiskNeutralizeLabel(risk_features=())
     expr = "Log(Mean($close * $volume + 1e-6, 20) + 1e-6)"
     source = pd.DataFrame({expr: np.tile(liquidity, 2)}, index=early.index.append(later.index))
     source = source.sample(frac=1, random_state=4)

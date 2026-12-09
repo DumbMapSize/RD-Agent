@@ -18,12 +18,11 @@ import pandas as pd
 import qlib
 from qlib.backtest import backtest
 from qlib.config import C
-from qlib.contrib.data.loader import Alpha158DL
 from qlib.contrib.eva.alpha import calc_ic
 from qlib.contrib.evaluate import risk_analysis
 from qlib.data import D
 from qlib.data.dataset.handler import DataHandlerLP
-from qlib.data.dataset.loader import DataLoader, StaticDataLoader
+from qlib.data.dataset.loader import DataLoader, QlibDataLoader, StaticDataLoader
 from qlib.log import get_module_logger
 from qlib.model.trainer import _log_task_info
 from qlib.utils import auto_filter_kwargs, get_callable_kwargs, init_instance_by_config
@@ -305,12 +304,17 @@ def _portfolio_by_topk(record: PortAnaRecord, eval_topks: list[int], scores: pd.
 
 
 def _dynamic_factor_names(loader, raw: pd.DataFrame) -> list:
-    children = getattr(loader, "data_loader_l", ())
-    static_loaders = [child for child in (loader, *children) if isinstance(child, StaticDataLoader)]
-    if not static_loaders:
+    loaders = getattr(loader, "data_loader_l", (loader,))
+    static_features = set()
+    base_features = set()
+    for child in loaders:
+        if isinstance(child, StaticDataLoader):
+            static_features.update(name for group, name in child.load().columns if group == "feature")
+        elif isinstance(child, QlibDataLoader) and child.is_group and "feature" in child.fields:
+            base_features.update(child.fields["feature"][1])
+    if not static_features:
         return []
-    static_features = {name for child in static_loaders for group, name in child.load().columns if group == "feature"}
-    static_features.difference_update(Alpha158DL.get_feature_config()[1])
+    static_features.difference_update(base_features)
     return [name for name in raw["feature"].columns if name in static_features]
 
 

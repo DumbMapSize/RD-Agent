@@ -1,18 +1,20 @@
+import pickle
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 import pytest
+import qlib
 import yaml
 from jinja2 import Template
-from qlib.contrib.data.handler import Alpha158
 from qlib.contrib.data.loader import Alpha158DL
 from qlib.data.dataset.handler import DataHandlerLP
 from qlib.data.dataset.loader import QlibDataLoader
 from qlib.utils import init_instance_by_config
 
 from rdagent.scenarios.qlib.experiment import feature_processors
+from rdagent.scenarios.qlib.experiment.feature_processors import Alpha158Core, Alpha158CoreDL, CSRiskNeutralizeLabel
 from rdagent.scenarios.qlib.experiment.model_training import build_model_run_env
 
 
@@ -26,13 +28,47 @@ TEMPLATES = (
 )
 
 
+def test_core_loader_round_trip_and_raw_risk_lookup_parity(tmp_path):
+    dates = pd.bdate_range("2025-01-02", periods=80)
+    (tmp_path / "calendars").mkdir()
+    (tmp_path / "calendars/day.txt").write_text("\n".join(dates.strftime("%Y-%m-%d")) + "\n")
+    instrument = "SH600000"
+    folder = tmp_path / "features" / instrument.lower()
+    folder.mkdir(parents=True)
+    rng = np.random.default_rng(42)
+    close = rng.uniform(10, 20, len(dates))
+    for field, values in {
+        "open": close * 0.99, "close": close, "high": close * 1.01, "low": close * 0.98,
+        "vwap": close, "volume": rng.uniform(1e6, 2e6, len(dates)),
+    }.items():
+        np.r_[0, values].astype("<f4").tofile(folder / f"{field}.day.bin")
+    qlib.init(provider_uri=str(tmp_path), expression_cache=None, dataset_cache=None, kernels=1)
+
+    legacy = Alpha158DL().load([instrument], dates[61], dates[-2])
+    loader = Alpha158CoreDL(config={"label": (["Ref($close, -1)/$close - 1"], ["LABEL0"])})
+    core = pickle.loads(pickle.dumps(loader)).load([instrument], dates[61], dates[-2])
+    expected_names = list(legacy["feature"].columns[:9]) + [
+        f"{family}{window}"
+        for family in ("ROC", "MA", "STD", "BETA", "RSQR", "RESI", "MAX", "MIN", "QTLU", "QTLD")
+        for window in (5, 10, 20, 30, 60)
+    ]
+    assert len(expected_names) == 59
+    assert core.columns.tolist() == [("feature", name) for name in expected_names] + [("label", "LABEL0")]
+    pd.testing.assert_frame_equal(core["feature"], legacy["feature"][expected_names], check_exact=True)
+    processor = CSRiskNeutralizeLabel()
+    missing = core.drop(columns=[("feature", name) for name in processor.risk_features])
+    expected = processor._risk_values(legacy)
+    assert np.isfinite(expected).all()
+    np.testing.assert_array_equal(processor._risk_values(missing), expected)
+
+
 @pytest.mark.parametrize("relative_path", TEMPLATES)
 @pytest.mark.parametrize("factor_kind", ["float32_zero", "float64_zero", "float64_nan", "float64_varying", "int64"])
 def test_research_templates_preserve_values_and_use_the_same_column_order(
     relative_path, factor_kind, monkeypatch, tmp_path
 ):
     path = TEMPLATE_ROOT / relative_path
-    env = build_model_run_env({}, "Tabular", num_features=159)
+    env = build_model_run_env({}, "Tabular", num_features=60)
     config = yaml.safe_load(Template(path.read_text()).render(**env))
     segments = config["task"]["dataset"]["kwargs"]["segments"]
     dates = pd.to_datetime([segments["train"][0], segments["train"][1], segments["test"][0]])
@@ -40,7 +76,7 @@ def test_research_templates_preserve_values_and_use_the_same_column_order(
         [dates, ["SH600000", "SH600001", "SH600002", "SH600003"]],
         names=["datetime", "instrument"],
     )
-    names = Alpha158DL.get_feature_config()[1]
+    names = Alpha158CoreDL.get_feature_config()[1]
     columns = pd.MultiIndex.from_tuples([*(("feature", name) for name in names), ("label", "LABEL0")])
     raw = pd.DataFrame(
         np.random.default_rng(42).normal(size=(len(index), len(columns))).astype("float32"),
@@ -85,7 +121,7 @@ def test_research_templates_preserve_values_and_use_the_same_column_order(
     handler = init_instance_by_config(handler_config)
     assert handler._data.columns.tolist() == sorted(handler._data.columns.tolist())
 
-    reference = Alpha158(
+    reference = Alpha158Core(
         instruments="csi300",
         start_time=segments["train"][0],
         end_time=segments["test"][1],
@@ -108,6 +144,9 @@ def test_research_templates_preserve_values_and_use_the_same_column_order(
         )
         expected = reference.fetch(data_key=data_key, col_set=DataHandlerLP.CS_RAW).sort_index(axis=1)
         pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+
+    if config["task"]["model"]["class"] == "GeneralPTNN":
+        assert config["task"]["model"]["kwargs"]["pt_model_kwargs"]["num_features"] == len(handler._data["feature"].columns)
 
     actual_norm = handler.infer_processors[1]
     reference_norm = reference.infer_processors[1]

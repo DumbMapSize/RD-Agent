@@ -1,7 +1,6 @@
 import pandas as pd
 
 from rdagent.components.runner import CachedRunner
-from rdagent.core.conf import RD_AGENT_SETTINGS
 from rdagent.core.exception import ModelEmptyError
 from rdagent.log import rdagent_logger as logger
 from rdagent.scenarios.qlib.developer.utils import process_factor_data
@@ -10,8 +9,8 @@ from rdagent.scenarios.qlib.experiment.model_experiment import QlibModelExperime
 from rdagent.scenarios.qlib.experiment.model_training import (
     build_model_run_env,
     inject_model_training_adapter,
-    normalize_model_type,
 )
+from rdagent.scenarios.qlib.experiment.workspace import alpha158_base_feature_count
 
 
 class QlibModelRunner(CachedRunner[QlibModelExperiment]):
@@ -31,7 +30,7 @@ class QlibModelRunner(CachedRunner[QlibModelExperiment]):
         if exp.based_experiments and exp.based_experiments[-1].result is None:
             exp.based_experiments[-1] = self.develop(exp.based_experiments[-1])
 
-        exist_sota_factor_exp = False
+        dynamic_feature_count = 0
         if exp.based_experiments:
             SOTA_factor = None
             # Filter and retain only QlibFactorExperiment instances
@@ -43,13 +42,12 @@ class QlibModelRunner(CachedRunner[QlibModelExperiment]):
                 SOTA_factor = process_factor_data(sota_factor_experiments_list)
 
             if SOTA_factor is not None and not SOTA_factor.empty:
-                exist_sota_factor_exp = True
                 combined_factors = SOTA_factor
                 combined_factors = combined_factors.sort_index()
                 combined_factors = combined_factors.loc[:, ~combined_factors.columns.duplicated(keep="last")]
                 new_columns = pd.MultiIndex.from_product([["feature"], combined_factors.columns])
                 combined_factors.columns = new_columns
-                num_features = str(RD_AGENT_SETTINGS.initial_fator_library_size + len(combined_factors.columns))
+                dynamic_feature_count = len(combined_factors.columns)
 
                 target_path = exp.experiment_workspace.workspace_path / "combined_factors_df.parquet"
 
@@ -63,32 +61,15 @@ class QlibModelRunner(CachedRunner[QlibModelExperiment]):
         inject_model_training_adapter(exp.experiment_workspace)
 
         task = exp.sub_tasks[0]
-        model_type = normalize_model_type(task.model_type)
-        env_to_use = build_model_run_env(
-            task.training_hyperparameters,
-            model_type,
-            num_features=num_features if exist_sota_factor_exp else None,
-        )
+        env_to_use = build_model_run_env(task.training_hyperparameters, task.model_type)
+        config_name = "conf_baseline_factors_model.yaml"
+        if dynamic_feature_count:
+            config_name = "conf_sota_factors_model.yaml"
+            base_count = alpha158_base_feature_count(exp.experiment_workspace, config_name, env_to_use)
+            env_to_use["num_features"] = str(base_count + dynamic_feature_count)
 
         logger.info(f"start to run {exp.sub_tasks[0].name} model")
-        if model_type == "TimeSeries":
-            if exist_sota_factor_exp:
-                result, stdout = exp.experiment_workspace.execute(
-                    qlib_config_name="conf_sota_factors_model.yaml", run_env=env_to_use
-                )
-            else:
-                result, stdout = exp.experiment_workspace.execute(
-                    qlib_config_name="conf_baseline_factors_model.yaml", run_env=env_to_use
-                )
-        else:
-            if exist_sota_factor_exp:
-                result, stdout = exp.experiment_workspace.execute(
-                    qlib_config_name="conf_sota_factors_model.yaml", run_env=env_to_use
-                )
-            else:
-                result, stdout = exp.experiment_workspace.execute(
-                    qlib_config_name="conf_baseline_factors_model.yaml", run_env=env_to_use
-                )
+        result, stdout = exp.experiment_workspace.execute(qlib_config_name=config_name, run_env=env_to_use)
 
         exp.result = result
         exp.stdout = stdout

@@ -10,6 +10,7 @@ from jinja2 import Template, TemplateError
 from mlflow.tracking import MlflowClient
 
 from rdagent.components.coder.model_coder.conf import MODEL_COSTEER_SETTINGS
+from rdagent.core.conf import RD_AGENT_SETTINGS
 from rdagent.core.experiment import FBWorkspace
 from rdagent.log import rdagent_logger as logger
 from rdagent.utils.env import QlibCondaConf, QlibCondaEnv, QTDockerEnv
@@ -73,13 +74,46 @@ def _extract_training_log_summary(execute_qlib_log: str) -> str:
     return "\n".join(matches)
 
 
+def _render_qrun_config(source: str, run_env: dict | None) -> dict:
+    env = {key: str(value) for key, value in (run_env or {}).items()}
+    return yaml.safe_load(Template(source).render({**os.environ, **env}))
+
+
+def read_workspace_qrun_config(workspace: FBWorkspace, config_name: str, run_env: dict | None = None) -> dict:
+    path = workspace.workspace_path / config_name
+    source = path.read_text(encoding="utf-8") if path.exists() else getattr(workspace, "file_dict", {}).get(config_name)
+    return _render_qrun_config(source, run_env) if source is not None else {}
+
+
+def alpha158_loader_config(handler: dict) -> dict | None:
+    loader = handler.get("data_loader", {})
+    children = loader.get("kwargs", {}).get("dataloader_l", [loader])
+    for child in children:
+        if isinstance(child, dict) and child.get("class", "").rsplit(".", 1)[-1] in {"Alpha158DL", "Alpha158CoreDL"}:
+            return child
+    return None
+
+
+def alpha158_base_feature_count(workspace: FBWorkspace, config_name: str, run_env: dict) -> int:
+    from qlib.utils import init_instance_by_config
+
+    config = read_workspace_qrun_config(workspace, config_name, run_env)
+    dataset = config.get("task", {}).get("dataset", {})
+    handler = dataset.get("kwargs", {}).get("handler", {})
+    loader = alpha158_loader_config(handler.get("kwargs") or config.get("data_handler_config", {}))
+    if loader is None and str(handler.get("class", "")).rsplit(".", 1)[-1] == "Alpha158":
+        loader = {"class": "Alpha158DL"}
+    if loader is None:
+        return RD_AGENT_SETTINGS.initial_fator_library_size
+    return len(init_instance_by_config(loader, default_module="qlib.contrib.data.loader").fields["feature"][1])
+
+
 def _uses_multi_fold(config_path: Path, run_env: dict) -> bool:
     try:
         source = config_path.read_text(encoding="utf-8")
         if "multi_fold" not in source:
             return False
-        env = {key: str(value) for key, value in run_env.items()}
-        config = yaml.safe_load(Template(source).render({**os.environ, **env}))
+        config = _render_qrun_config(source, run_env)
         return isinstance(config, dict) and bool(config.get("multi_fold"))
     except (OSError, TemplateError, yaml.YAMLError):
         # Let qrun handle missing files and invalid legacy configuration.

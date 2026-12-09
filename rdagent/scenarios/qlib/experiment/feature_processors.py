@@ -1,7 +1,39 @@
 import numpy as np
 import pandas as pd
+from qlib.contrib.data.handler import Alpha158
+from qlib.contrib.data.loader import Alpha158DL
 from qlib.data import D
 from qlib.data.dataset.processor import Processor, get_group_columns
+
+
+ALPHA158_CORE_CONFIG = {
+    "kbar": {},
+    "rolling": {
+        "windows": [5, 10, 20, 30, 60],
+        "include": ["ROC", "MA", "STD", "BETA", "RSQR", "RESI", "MAX", "MIN", "QTLU", "QTLD"],
+    },
+}
+
+
+class Alpha158CoreDL(Alpha158DL):
+    """Load the Core_PriceVol subset of Alpha158."""
+
+    @staticmethod
+    def get_feature_config(config=ALPHA158_CORE_CONFIG):
+        rolling = config.get("rolling", {})
+        # QLib's rolling selector is named LOW, while the emitted feature is MIN.
+        include = rolling.get("include")
+        if include is not None and "MIN" in include:
+            selectors = ["LOW" if name == "MIN" else name for name in include]
+            config = {**config, "rolling": {**rolling, "include": selectors}}
+        return Alpha158DL.get_feature_config(config)
+
+
+class Alpha158Core(Alpha158):
+    """Use Core_PriceVol with the standard Alpha158 handler processors."""
+
+    def get_feature_config(self):
+        return Alpha158CoreDL.get_feature_config()
 
 
 class Float64Features(Processor):
@@ -45,10 +77,12 @@ class CSRiskNeutralizeLabel(Processor):
         ols_label_clip: float = 5.0,
         clip_std: float = 3.0,
         min_cross_section: int = 15,
+        risk_exprs: dict[str, str] | None = None,
     ) -> None:
         super().__init__()
         self.fields_group = fields_group
         self.risk_features = tuple(risk_features)
+        self.risk_exprs = dict(risk_exprs or {})
         self.liquidity_expr = liquidity_expr
         self.risk_clip = risk_clip
         self.ols_label_clip = ols_label_clip
@@ -62,20 +96,42 @@ class CSRiskNeutralizeLabel(Processor):
         return True
 
     def _risk_values(self, df: pd.DataFrame) -> np.ndarray:
-        columns = [("feature", name) for name in self.risk_features if ("feature", name) in df.columns]
-        risk_values = df[columns].to_numpy(dtype=float, na_value=np.nan)
-        if self.liquidity_expr is None:
-            return risk_values
+        missing = [name for name in self.risk_features if ("feature", name) not in df.columns]
+        missing_exprs = {}
+        if missing:
+            expressions, names = Alpha158DL.get_feature_config()
+            by_name = dict(zip(names, expressions, strict=True))
+            by_name.update(getattr(self, "risk_exprs", {}))
+            for name in missing:
+                if name not in by_name:
+                    raise ValueError(f"No QLib expression for risk feature {name!r}; supply it in risk_exprs")
+                missing_exprs[name] = by_name[name]
 
-        dates = df.index.get_level_values("datetime")
-        instruments = df.index.get_level_values("instrument").unique().tolist()
-        liquidity = D.features(instruments, [self.liquidity_expr], start_time=dates.min(), end_time=dates.max())
-        if liquidity.empty:
-            return np.column_stack((risk_values, np.full(len(df), np.nan)))
-        if liquidity.index.names != df.index.names:
-            liquidity = liquidity.reorder_levels(df.index.names)
-        aligned = liquidity[self.liquidity_expr].reindex(df.index).to_numpy(dtype=float, na_value=np.nan)
-        return np.column_stack((risk_values, aligned))
+        expressions = list(missing_exprs.values())
+        if self.liquidity_expr is not None:
+            expressions.append(self.liquidity_expr)
+        fetched = pd.DataFrame(index=df.index)
+        if expressions:
+            expressions = list(dict.fromkeys(expressions))
+            dates = df.index.get_level_values("datetime")
+            instruments = df.index.get_level_values("instrument").unique().tolist()
+            fetched = D.features(instruments, expressions, start_time=dates.min(), end_time=dates.max())
+            if fetched.empty:
+                fetched = pd.DataFrame(np.nan, index=df.index, columns=expressions)
+            else:
+                if fetched.index.names != df.index.names:
+                    fetched = fetched.reorder_levels(df.index.names)
+                fetched = fetched.reindex(df.index)
+
+        exposures = [
+            fetched[missing_exprs[name]] if name in missing_exprs else df[("feature", name)]
+            for name in self.risk_features
+        ]
+        if self.liquidity_expr is not None:
+            exposures.append(fetched[self.liquidity_expr])
+        if not exposures:
+            return np.empty((len(df), 0))
+        return np.column_stack([series.to_numpy(dtype=float, na_value=np.nan) for series in exposures])
 
     def _normalize(self, y: np.ndarray, risks: np.ndarray) -> np.ndarray:
         if len(y) < self.min_cross_section or risks.shape[1] == 0:

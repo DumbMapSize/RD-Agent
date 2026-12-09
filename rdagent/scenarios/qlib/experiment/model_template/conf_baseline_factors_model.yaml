@@ -12,7 +12,7 @@ data_handler_config: &data_handler_config
         module_path: qlib_static_safe_loader.py
         kwargs:
             dataloader_l:
-                - class: qlib.contrib.data.loader.Alpha158DL
+                - class: rdagent.scenarios.qlib.experiment.feature_processors.Alpha158CoreDL
                   kwargs:
                     config:
                         label:
@@ -184,7 +184,7 @@ task:
             GPU: 0
             pt_model_uri: "model.model_cls"
             pt_model_kwargs: {
-                "num_features": 158,
+                "num_features": 59,
                 {% if num_timesteps %}num_timesteps: {{ num_timesteps }}{% endif %}
             }                    
     dataset:
