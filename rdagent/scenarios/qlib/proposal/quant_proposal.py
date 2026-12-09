@@ -92,9 +92,10 @@ class QlibQuantHypothesisGen(FactorAndModelHypothesisGen):
         super().__init__(scen)
 
     def prepare_context(self, trace: Trace) -> Tuple[dict, bool]:
+        action_selection = (QUANT_PROP_SETTING.action_selection or "bandit").strip().lower()
 
         # ========= Bandit ==========
-        if QUANT_PROP_SETTING.action_selection == "bandit":
+        if action_selection == "bandit":
             if len(trace.hist) > 0:
                 _record_bandit_experiment(trace.controller, trace.hist, len(trace.hist) - 1)
                 current_metrics = _current_strategy_metrics(trace.hist)
@@ -102,7 +103,7 @@ class QlibQuantHypothesisGen(FactorAndModelHypothesisGen):
             else:
                 action = "factor"
         # ========= LLM ==========
-        elif QUANT_PROP_SETTING.action_selection == "llm":
+        elif action_selection == "llm":
             hypothesis_and_feedback = (
                 T("scenarios.qlib.prompts:quant_hypothesis_and_feedback").r(
                     trace=trace, detailed_experiment=trace.hist[-1][0]
@@ -128,8 +129,15 @@ class QlibQuantHypothesisGen(FactorAndModelHypothesisGen):
 
             action = json.loads(resp).get("action", "factor")
         # ========= random ==========
-        elif QUANT_PROP_SETTING.action_selection == "random":
+        elif action_selection == "random":
             action = random.choice(["factor", "model"])
+        elif action_selection in {"factor", "model"}:
+            action = action_selection
+        else:
+            raise ValueError(
+                f"Unsupported action_selection {action_selection!r}. "
+                "Supported strategies are 'bandit', 'llm', 'random', 'factor', and 'model'."
+            )
         self.targets = action
 
         qaunt_rag = None

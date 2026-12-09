@@ -1,4 +1,6 @@
+import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
@@ -8,6 +10,7 @@ from rdagent.components.coder.factor_coder.factor import FactorTask
 from rdagent.components.coder.model_coder.model import ModelTask
 from rdagent.core.proposal import Trace
 from rdagent.scenarios.qlib.experiment.quant_experiment import QlibQuantScenario
+from rdagent.scenarios.qlib.proposal import quant_proposal
 from rdagent.scenarios.qlib.proposal.factor_proposal import QlibFactorHypothesis2Experiment
 from rdagent.scenarios.qlib.proposal.model_proposal import QlibModelHypothesis2Experiment
 from rdagent.scenarios.qlib.proposal.quant_proposal import QlibQuantHypothesisGen, QuantTrace
@@ -266,6 +269,83 @@ def test_quant_experiment_generation_numbers_trials_chronologically(converter, a
     context, _ = converter().prepare_context(DummyHypothesis(action, "proposed-hypothesis", "reason-marker"), trace)
 
     assert_trial_order(context["hypothesis_and_feedback"], *expected_trials)
+
+
+@pytest.mark.parametrize(
+    ("selection", "action", "other_action"),
+    [(" FaCtOr ", "factor", "model"), ("model", "model", "factor")],
+)
+def test_quant_hypothesis_generation_locks_action(monkeypatch, selection, action, other_action):
+    monkeypatch.setattr(QUANT_PROP_SETTING, "action_selection", selection)
+    scenario = DummyQuantScenario()
+    trace = QuantTrace(scenario)
+    experiment = SimpleNamespace(
+        hypothesis=DummyHypothesis(action, "previous", "reason"),
+        sub_tasks=[],
+        result=None,
+        stdout="",
+    )
+    trace.hist = [(experiment, make_feedback())]
+    monkeypatch.setattr(trace.controller, "decide", Mock(side_effect=AssertionError("bandit sampling during lock")))
+    monkeypatch.setattr(
+        quant_proposal, "_record_bandit_experiment", Mock(side_effect=AssertionError("bandit recording during lock"))
+    )
+    monkeypatch.setattr(
+        quant_proposal, "APIBackend", Mock(side_effect=AssertionError("LLM action selection during lock"))
+    )
+
+    generator = QlibQuantHypothesisGen(scenario)
+    context, _ = generator.prepare_context(trace)
+
+    assert generator.targets == action
+    assert context["hypothesis_specification"] == T(f"scenarios.qlib.prompts:{action}_hypothesis_specification").r()
+    assert generator.convert_response(json.dumps({"action": other_action})).action == action
+    assert generator.convert_response("{}").action == action
+
+
+def test_quant_hypothesis_generation_rejects_invalid_action_selection(monkeypatch):
+    monkeypatch.setattr(QUANT_PROP_SETTING, "action_selection", "unknown")
+    scenario = DummyQuantScenario()
+
+    with pytest.raises(ValueError, match=r"unknown.*'bandit', 'llm', 'random', 'factor', and 'model'"):
+        QlibQuantHypothesisGen(scenario).prepare_context(QuantTrace(scenario))
+
+
+def test_quant_hypothesis_generation_still_uses_bandit(monkeypatch):
+    monkeypatch.setattr(QUANT_PROP_SETTING, "action_selection", "bandit")
+    scenario = DummyQuantScenario()
+    trace = QuantTrace(scenario)
+    generator = QlibQuantHypothesisGen(scenario)
+    decide = Mock(return_value="model")
+    monkeypatch.setattr(trace.controller, "decide", decide)
+
+    generator.prepare_context(trace)
+    assert generator.targets == "factor"
+    decide.assert_not_called()
+
+    experiment = SimpleNamespace(
+        hypothesis=DummyHypothesis("factor", "previous", "reason"),
+        sub_tasks=[],
+        result=pd.Series(
+            {
+                "IC": 0.03,
+                "ICIR": 0.24,
+                "Rank IC": 0.02,
+                "Rank ICIR": 0.15,
+                "1day.excess_return_with_cost.annualized_return": 0.2,
+                "1day.excess_return_with_cost.information_ratio": 1.0,
+                "1day.excess_return_with_cost.max_drawdown": -0.1,
+            }
+        ),
+        stdout="",
+    )
+    trace.hist = [(experiment, make_feedback(True))]
+
+    generator.prepare_context(trace)
+
+    decide.assert_called_once()
+    assert decide.call_args.args[0].rank_ic == 0.02
+    assert generator.targets == "model"
 
 
 def test_quant_hypothesis_generation_uses_research_history(monkeypatch):

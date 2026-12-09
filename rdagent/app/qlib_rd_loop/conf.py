@@ -111,7 +111,7 @@ class QuantBasePropSetting(BasePropSetting):
     """Number of evolutions"""
 
     action_selection: str = "bandit"
-    """Action selection strategy: 'bandit' for bandit-based selection, 'llm' for LLM-based selection, 'random' for random selection"""
+    """Action selection strategy: 'bandit', 'llm', 'random', 'factor', or 'model'."""
 
 
 FACTOR_PROP_SETTING = FactorBasePropSetting()
