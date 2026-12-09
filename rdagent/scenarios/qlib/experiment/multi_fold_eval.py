@@ -332,6 +332,7 @@ def _factor_diagnostics(
         values = pd.Series(np.where(finite, factor, np.nan), index=labels.index)
         _, resid_ic = calc_ic(values, residuals)
         top_excess = topk_label_diagnostic(values, labels, 20)["excess_label"]
+        bot_excess = topk_label_diagnostic(-values, labels, 20)["excess_label"]
         has_importance = bool(importances) and name in mean_importance.index
         gain_rank = _finite_number(gain_ranks.loc[name]) if has_importance else None
         diagnostics[str(name)] = {
@@ -339,6 +340,7 @@ def _factor_diagnostics(
             "nonzero_finite_fraction": float((finite & (factor != 0)).mean()),
             "standalone_resid_rank_ic": _finite_number(resid_ic.mean()),
             "standalone_top20_excess_bps": _finite_number(top_excess.mean() * 10_000),
+            "standalone_bot20_excess_bps": _finite_number(bot_excess.mean() * 10_000),
             "lgbm_gain_share": _finite_number(mean_importance.loc[name, "gain"]) if has_importance else None,
             "lgbm_split_share": _finite_number(mean_importance.loc[name, "split"]) if has_importance else None,
             "lgbm_gain_rank": int(gain_rank) if gain_rank is not None else None,

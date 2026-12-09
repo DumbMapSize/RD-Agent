@@ -568,6 +568,7 @@ def test_dynamic_factor_diagnostics_use_raw_coverage_fractional_ties_and_positio
     assert dynamic["nonzero_finite_fraction"] == pytest.approx(21 / 24)
     assert dynamic["standalone_resid_rank_ic"] == pytest.approx(-0.9988700550129496)
     assert dynamic["standalone_top20_excess_bps"] == pytest.approx(-0.05)
+    assert dynamic["standalone_bot20_excess_bps"] == pytest.approx(-2.0)
     assert dynamic["lgbm_gain_share"] == pytest.approx(.4)
     assert dynamic["lgbm_split_share"] == pytest.approx(.6)
     assert dynamic["lgbm_gain_rank"] == 2
