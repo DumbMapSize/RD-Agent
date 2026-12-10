@@ -114,7 +114,7 @@ def _uses_multi_fold(config_path: Path, run_env: dict) -> bool:
         if "multi_fold" not in source:
             return False
         config = _render_qrun_config(source, run_env)
-        return isinstance(config, dict) and bool(config.get("multi_fold"))
+        return isinstance(config, dict) and "multi_fold" in config
     except (OSError, TemplateError, yaml.YAMLError):
         # Let qrun handle missing files and invalid legacy configuration.
         return False

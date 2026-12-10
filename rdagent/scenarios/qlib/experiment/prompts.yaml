@@ -162,7 +162,7 @@ qlib_factor_from_report_rich_style_description : |-
 qlib_factor_experiment_setting: |-
   | Dataset 📊 | Model 🤖    | Factors 🌟       | Data Split  🧮                                   |
   |---------|----------|---------------|-------------------------------------------------|
-  | CSI300 | LightGBM (3-seed rank average) or SOTA PyTorch NN (1 seed) | Alpha158 Core + candidate factors | S5: 3-year rolling window with 2 years of training and 1 year of validation, with label-horizon purge gaps. 19 contiguous test folds of 60 trading days (22 in the last fold), spanning 2022-03-01..2026-09-10. |
+  | CSI300 | LightGBM (3-seed rank average) or SOTA PyTorch NN (1 seed) | Alpha158 Core + candidate factors | S5: 3-year rolling window with 12 months of validation, a 2-session train/validation purge and a 2-session label horizon for fold boundaries. 19 contiguous test folds of up to 60 trading days (22 in the last fold), spanning 2022-03-01..2026-09-10. |
 
   Alpha158 Core (Core_PriceVol) has 59 features: 9 KBAR features and 10 rolling price, trend, and volatility families (ROC, MA, STD, BETA, RSQR, RESI, MAX, MIN, QTLU, QTLD) over `[5, 10, 20, 30, 60]` sessions. The base excludes volume-derived indicators, cross-sectional and market-relative features, and non-OHLCV fields.
 
@@ -264,7 +264,7 @@ qlib_model_rich_style_description: |-
 qlib_model_experiment_setting: |-
   | Dataset 📊 | Model 🤖    | Factors 🌟       | Data Split  🧮                                   |
   |---------|----------|---------------|-------------------------------------------------|
-  | CSI300 | RDAgent-dev PyTorch NN (1 seed), LightGBM baseline (3-seed rank average) | Alpha158 Core with optional SOTA factors | S5: 3-year rolling window with 2 years of training and 1 year of validation, with label-horizon purge gaps. 19 contiguous test folds of 60 trading days (22 in the last fold), spanning 2022-03-01..2026-09-10. |
+  | CSI300 | RDAgent-dev PyTorch NN (1 seed), LightGBM baseline (3-seed rank average) | Alpha158 Core with optional SOTA factors | S5: 3-year rolling window with 12 months of validation, a 2-session train/validation purge and a 2-session label horizon for fold boundaries. 19 contiguous test folds of up to 60 trading days (22 in the last fold), spanning 2022-03-01..2026-09-10. |
 
   Alpha158 Core (Core_PriceVol) has 59 features: 9 KBAR features and 10 rolling price, trend, and volatility families (ROC, MA, STD, BETA, RSQR, RESI, MAX, MIN, QTLU, QTLD) over `[5, 10, 20, 30, 60]` sessions. The base excludes volume-derived indicators, cross-sectional and market-relative features, and non-OHLCV fields.
 

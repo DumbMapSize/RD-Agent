@@ -1,9 +1,10 @@
+import hashlib
 import json
 import random
 import re
 from copy import deepcopy
 from dataclasses import asdict, replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from shutil import copytree
 from types import SimpleNamespace
@@ -28,7 +29,7 @@ from qlib.workflow.recorder import MLflowRecorder
 
 from rdagent.scenarios.qlib.developer.feedback import _comparison_evidence, _experiment_evidence
 from rdagent.scenarios.qlib.experiment import lightgbm_two_stage as lgbm
-from rdagent.scenarios.qlib.experiment import multi_fold_eval as multi, workspace
+from rdagent.scenarios.qlib.experiment import multi_fold_eval as multi, rolling_schedule as rolling, workspace
 from rdagent.scenarios.qlib.experiment.feature_processors import Alpha158CoreDL
 from rdagent.utils.env import EnvResult
 
@@ -38,36 +39,48 @@ FOLDS = [
     {"name": "second", "train": ["2026-01-05", "2026-01-07"], "valid": ["2026-01-08", "2026-01-09"],
      "test": ["2026-01-12", "2026-01-13"]},
 ]
-S5 = """\
-F01_202203 2019-02-25 2021-02-22 2021-02-25 2022-02-25 2022-03-01 2022-05-30
-F02_202205 2019-05-27 2021-05-24 2021-05-27 2022-05-27 2022-05-31 2022-08-23
-F03_202208 2019-08-22 2021-08-18 2021-08-23 2022-08-22 2022-08-24 2022-11-23
-F04_202211 2019-11-22 2021-11-17 2021-11-22 2022-11-22 2022-11-24 2023-02-23
-F05_202302 2020-02-24 2022-02-17 2022-02-22 2023-02-22 2023-02-24 2023-05-24
-F06_202305 2020-05-25 2022-05-18 2022-05-23 2023-05-23 2023-05-25 2023-08-18
-F07_202308 2020-08-17 2022-08-12 2022-08-17 2023-08-17 2023-08-21 2023-11-20
-F08_202311 2020-11-17 2022-11-14 2022-11-17 2023-11-17 2023-11-21 2024-02-21
-F09_202402 2021-02-22 2023-02-15 2023-02-20 2024-02-20 2024-02-22 2024-05-22
-F10_202405 2021-05-21 2023-05-17 2023-05-22 2024-05-21 2024-05-23 2024-08-15
-F11_202408 2021-08-16 2023-08-09 2023-08-14 2024-08-14 2024-08-16 2024-11-18
-F12_202411 2021-11-15 2023-11-10 2023-11-15 2024-11-15 2024-11-19 2025-02-19
-F13_202502 2022-02-18 2024-02-06 2024-02-19 2025-02-18 2025-02-20 2025-05-20
-F14_202505 2022-05-19 2024-05-15 2024-05-20 2025-05-19 2025-05-21 2025-08-13
-F15_202508 2022-08-12 2024-08-07 2024-08-12 2025-08-12 2025-08-14 2025-11-13
-F16_202511 2022-11-14 2024-11-07 2024-11-12 2025-11-12 2025-11-14 2026-02-09
-F17_202602 2023-02-06 2025-01-24 2025-02-06 2026-02-06 2026-02-10 2026-05-18
-F18_202605 2023-05-15 2025-05-12 2025-05-15 2026-05-15 2026-05-19 2026-08-11
-F19_202608 2023-08-10 2025-08-06 2025-08-11 2026-08-10 2026-08-12 2026-09-10
-""".splitlines()
 TEMPLATE_DIR = Path(multi.__file__).parent
 TEMPLATES = sorted(TEMPLATE_DIR.glob("*_template/conf*.yaml"))
 
 
+S5_REGRESSION_SCHEDULE = {
+    "test_start": "2022-03-01",
+    "test_end": "2026-09-10",
+    "step_trading_days": 60,
+    "window_years": 3,
+    "valid_months": 12,
+    "purge_trading_days": 2,
+    "label_horizon": 2,
+}
+
+
+@pytest.fixture(scope="module")
+def cn_calendar():
+    path = Path("~/.qlib/qlib_data/cn_data/calendars/day.txt").expanduser()
+    if not path.is_file():
+        pytest.skip("The cn_data calendar is unavailable")
+    return rolling.daily_calendar(path.read_text().splitlines())
+
+
+def test_historical_s5_schedule_matches_original_fold_digest(cn_calendar):
+    folds = rolling.resolve_rolling_folds(S5_REGRESSION_SCHEDULE, cn_calendar)
+    assert len(folds) == 19
+    # Digest of the explicit S5 list at 12029f3, using the feedback evidence format.
+    digest = hashlib.sha256(json.dumps({"folds": folds}, sort_keys=True).encode()).hexdigest()
+    assert digest == "ab4bad003804d5c95760629ff9ab0504a2dd973db3fa73a7e6c673aeee2f1378"
+
+
 @pytest.mark.parametrize("path", TEMPLATES, ids=lambda path: path.name)
-def test_templates_use_fixed_schedule(path):
+def test_templates_share_a_self_contained_rolling_schedule(path, cn_calendar):
+    assert len(TEMPLATES) == 5
     config = yaml.safe_load(multi.render_template(str(path)))
-    folds, seeds = multi._parse_multi_fold(config["multi_fold"])
-    assert [" ".join([f["name"], *f["train"], *f["valid"], *f["test"]]) for f in folds] == S5
+    schedule, seeds = multi._parse_multi_fold(config["multi_fold"])
+    baseline = yaml.safe_load(TEMPLATES[0].read_text())
+    assert schedule == rolling.parse_rolling_schedule(baseline["multi_fold"]["schedule"])
+    folds = rolling.resolve_rolling_folds(schedule, cn_calendar)
+    bounds = rolling.rolling_date_bounds(folds, schedule["label_horizon"], cn_calendar)
+    rolling.validate_rolling_dates(config, bounds)
+
     is_lgbm = config["task"]["model"]["class"] == "LGBModel"
     assert seeds == ([42, 123, 2024] if is_lgbm else [42])
     assert multi._parse_eval_topks(config["multi_fold"]) == [20, 30]
@@ -78,22 +91,128 @@ def test_templates_use_fixed_schedule(path):
     else:
         assert "two_stage" not in config["multi_fold"]
     assert config["multi_fold"]["blend"] == "rank_avg"
-    assert config["port_analysis_config"]["backtest"]["start_time"] == date(2022, 3, 2)
-    assert config["port_analysis_config"]["backtest"]["end_time"] == date(2026, 9, 11)
-    strategy = config["port_analysis_config"]["strategy"]["kwargs"]
-    assert (strategy["topk"], strategy["n_drop"], strategy["forbid_all_trade_at_limit"]) == (20, 2, False)
-    exchange = config["port_analysis_config"]["backtest"]["exchange_kwargs"]
-    assert (exchange["open_cost"], exchange["close_cost"]) == (0.0005, 0.001)
-    handler = config["data_handler_config"]
-    assert (str(handler["start_time"]), str(handler["end_time"])) == ("2017-09-04", "2026-09-14")
+    assert config["port_analysis_config"] == baseline["port_analysis_config"]
     assert {
-        name: list(map(str, bounds)) for name, bounds in config["task"]["dataset"]["kwargs"]["segments"].items()
-    } == {key: folds[-1][key] for key in ("train", "valid", "test")}
-    norm = handler["infer_processors"][1]["kwargs"]
+        name: list(map(str, dates)) for name, dates in config["task"]["dataset"]["kwargs"]["segments"].items()
+    } == {key: folds[-1][key] for key in rolling.SEGMENTS}
+    handler = config["data_handler_config"]
+    norm, = (item["kwargs"] for item in handler["infer_processors"] if item["class"] == "RobustZScoreNorm")
     assert [str(norm["fit_start_time"]), str(norm["fit_end_time"])] == folds[-1]["train"]
+    assert str(handler["start_time"]) == str(baseline["data_handler_config"]["start_time"])
+    assert str(handler["end_time"]) == bounds["label_maturity_end"]
     prompts = yaml.safe_load((TEMPLATE_DIR / "prompts.yaml").read_text(encoding="utf-8"))
-    for key in ("qlib_factor_experiment_setting", "qlib_model_experiment_setting"):
+    last_days = len(cn_calendar[cn_calendar.slice_indexer(*folds[-1]["test"])])
+    for key in rolling.PROMPT_SETTINGS:
+        assert f"{len(folds)} contiguous test folds" in prompts[key]
+        assert f"({last_days} in the last fold)" in prompts[key]
         assert re.findall(r"\d{4}-\d{2}-\d{2}", prompts[key]) == [folds[0]["test"][0], folds[-1]["test"][1]]
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    ({"step_trading_days": True}, "step_trading_days"),
+    ({"step_trading_days": 0}, "step_trading_days"),
+    ({"window_years": -3}, "window_years"),
+    ({"valid_months": "12"}, "valid_months"),
+    ({"label_horizon": 2.0}, "label_horizon"),
+    ({"purge_trading_days": 1}, "at least label_horizon"),
+    ({"test_start": "20220910"}, "YYYY-MM-DD"),
+    ({"test_start": datetime(2022, 3, 1)}, "YYYY-MM-DD"),
+    ({"test_end": "2022-01-01"}, "on or before"),
+    ({"unknown": 1}, "unknown"),
+])
+def test_schedule_schema_rejected_before_qlib_initialization(tmp_path, monkeypatch, change, error):
+    path = tmp_path / "config.yaml"
+    schedule = S5_REGRESSION_SCHEDULE | change
+    path.write_text(yaml.safe_dump({"multi_fold": {"schedule": schedule, "seeds": [42]}}))
+    init = Mock()
+    monkeypatch.setattr(multi, "_init_qlib", init)
+    with pytest.raises(ValueError, match=error):
+        multi.evaluate(str(path))
+    init.assert_not_called()
+
+
+@pytest.mark.parametrize("spec", [{}, {"folds": FOLDS, "schedule": None}])
+def test_multi_fold_requires_exactly_one_mode(spec):
+    with pytest.raises(ValueError, match="exactly one"):
+        multi._parse_multi_fold({"seeds": [42], **spec})
+
+
+@pytest.mark.parametrize("schedule", [None, [], {"test_start": "2022-01-01"}])
+def test_schedule_requires_a_complete_mapping(schedule):
+    with pytest.raises(ValueError, match="schedule"):
+        rolling.parse_rolling_schedule(schedule)
+
+
+def test_rolling_boundaries_across_holidays_leap_day_and_short_last_fold():
+    calendar = pd.bdate_range("2018-01-01", "2024-03-08").drop(pd.Timestamp("2024-03-04"))
+    schedule = S5_REGRESSION_SCHEDULE | {
+        "test_start": date(2024, 3, 2), "test_end": "2024-03-07", "step_trading_days": 2,
+    }
+    folds = rolling.resolve_rolling_folds(schedule, calendar)
+    assert folds == [
+        {"name": "F01_202403", "train": ["2021-03-01", "2023-02-23"],
+         "valid": ["2023-02-28", "2024-02-29"], "test": ["2024-03-05", "2024-03-06"]},
+        {"name": "F02_202403", "train": ["2021-03-05", "2023-03-01"],
+         "valid": ["2023-03-06", "2024-03-05"], "test": ["2024-03-07", "2024-03-07"]},
+    ]
+    with pytest.raises(ValueError, match="label maturity"):
+        rolling.rolling_date_bounds(folds, schedule["label_horizon"], calendar)
+    assert rolling.rolling_date_bounds(folds, 2, calendar.append(pd.DatetimeIndex(["2024-03-11"]))) == {
+        "first_train": "2021-03-01", "label_maturity_end": "2024-03-11",
+        "backtest": {"start_time": "2024-03-06", "end_time": "2024-03-08"},
+    }
+
+
+@pytest.mark.parametrize(("start", "end", "change", "error"), [
+    ("2018-01-01", "2024-03-09", {"test_start": "2024-03-02", "test_end": "2024-03-03"}, "no trading sessions"),
+    ("2018-01-01", "2024-03-08", {"test_end": "2024-03-11"}, "does not cover"),
+    ("2024-03-01", "2024-03-08", {"test_start": "2024-03-01"}, "history for label_horizon"),
+    ("2022-01-01", "2024-03-08", {}, "full rolling window"),
+    ("2021-03-01", "2024-03-08", {"purge_trading_days": 600}, "history for the purge"),
+    ("2018-01-01", "2024-03-08", {"window_years": 1}, "empty train"),
+])
+def test_rolling_schedule_rejects_unavailable_or_empty_segments(start, end, change, error):
+    calendar = pd.bdate_range(start, end)
+    spec = S5_REGRESSION_SCHEDULE | {"test_start": "2024-03-05", "test_end": "2024-03-07"} | change
+    with pytest.raises(ValueError, match=error):
+        rolling.resolve_rolling_folds(spec, calendar)
+
+
+@pytest.mark.parametrize("calendar", [
+    [], ["2024-01-02", "2024-01-02"], ["2024-01-03", "2024-01-02"],
+    ["NaT"], ["2024-01-02T00:00Z"], ["2024-01-02 01:00"],
+])
+def test_rolling_schedule_rejects_invalid_calendars(calendar):
+    with pytest.raises(ValueError, match="Trading calendar"):
+        rolling.resolve_rolling_folds(S5_REGRESSION_SCHEDULE, calendar)
+
+
+@pytest.mark.parametrize(("target", "field", "error"), [
+    ("handler", "start_time", "must cover"),
+    ("handler", "end_time", "must cover"),
+    ("backtest", "start_time", "stitched execution"),
+    ("backtest", "end_time", "stitched execution"),
+])
+def test_runtime_rejects_inconsistent_schedule_dates(cn_calendar, tmp_path, monkeypatch, target, field, error):
+    config = yaml.safe_load(TEMPLATES[0].read_text())
+    schedule = config["multi_fold"]["schedule"]
+    folds = rolling.resolve_rolling_folds(schedule, cn_calendar)
+    bounds = rolling.rolling_date_bounds(folds, schedule["label_horizon"], cn_calendar)
+    if target == "handler":
+        too_late = pd.Timestamp(bounds["first_train"]) + pd.Timedelta(days=1)
+        too_early = pd.Timestamp(bounds["label_maturity_end"]) - pd.Timedelta(days=1)
+        config["data_handler_config"][field] = (too_late if field == "start_time" else too_early).date()
+    else:
+        config["port_analysis_config"]["backtest"][field] = (pd.Timestamp(bounds["backtest"][field]) + pd.Timedelta(days=1)).date()
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    monkeypatch.setattr(multi, "_init_qlib", Mock())
+    monkeypatch.setattr(multi, "D", SimpleNamespace(calendar=Mock(return_value=cn_calendar)))
+    loader = Mock()
+    monkeypatch.setattr(multi, "init_instance_by_config", loader)
+    with pytest.raises(ValueError, match=error):
+        multi.evaluate(str(path))
+    loader.assert_not_called()
 
 
 @pytest.mark.parametrize("topks", [[], [20, 20], [True], [0], [20.0], "20"])
@@ -146,7 +265,8 @@ def test_tracking_uri_precedence(monkeypatch, tmp_path):
 @pytest.mark.parametrize(("yaml_source", "multi_fold"), [
     (None, False),
     ("task: {model: LGBModel}", False),
-    ("multi_fold: {}\ntask: {}", False),
+    ("multi_fold: {}\ntask: {}", True),
+    ("multi_fold:\n  schedule: {test_start: 2026-01-01}\n", True),
     ("task:\n  class: {{ dataset_cls }}\nmulti_fold:\n  seeds: [42]\n", True),
     ("task:\n  class: {{ dataset_cls }}\n{% if enable_multi_fold %}multi_fold: {seeds: [42]}{% endif %}", True),
 ])

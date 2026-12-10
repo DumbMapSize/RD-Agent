@@ -34,20 +34,30 @@ from ruamel.yaml import YAML
 
 from rdagent.scenarios.qlib.experiment import lightgbm_two_stage
 from rdagent.scenarios.qlib.experiment.rank_diagnostics import topk_label_diagnostic
+from rdagent.scenarios.qlib.experiment.rolling_schedule import (
+    SEGMENTS,
+    parse_rolling_schedule,
+    resolve_rolling_folds,
+    rolling_date_bounds,
+    validate_rolling_dates,
+)
 
-_SEGMENTS = ("train", "valid", "test")
 _INDEX_NAMES = ["datetime", "instrument"]
 _PORTFOLIO_REPORT = "portfolio_analysis/report_normal_1day.pkl"
 
 
-def _parse_multi_fold(spec: dict) -> tuple[list[dict], list[int]]:
+def _parse_multi_fold(spec: dict) -> tuple[list[dict] | dict, list[int]]:
     if not isinstance(spec, dict):
         raise ValueError("multi_fold must be a mapping")
+    if ("folds" in spec) == ("schedule" in spec):
+        raise ValueError("multi_fold must contain exactly one of folds or schedule")
     if spec.get("blend", "rank_avg") != "rank_avg":
         raise ValueError("multi_fold.blend must be rank_avg")
     seeds = spec.get("seeds")
     if not isinstance(seeds, list) or not seeds or any(type(seed) is not int for seed in seeds):
         raise ValueError("multi_fold.seeds must be a non-empty list of ints")
+    if "schedule" in spec:
+        return parse_rolling_schedule(spec["schedule"]), seeds
     supplied_folds = spec.get("folds")
     if not isinstance(supplied_folds, list) or not supplied_folds:
         raise ValueError("multi_fold.folds must be a non-empty list")
@@ -58,7 +68,7 @@ def _parse_multi_fold(spec: dict) -> tuple[list[dict], list[int]]:
         if not isinstance(name, str) or not name.strip() or name in names:
             raise ValueError("Each fold must have a unique, non-empty name")
         fold = {"name": name}
-        for segment in _SEGMENTS:
+        for segment in SEGMENTS:
             bounds = entry.get(segment)
             if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
                 raise ValueError(f"Fold {name} {segment} must contain a start and end date")
@@ -145,7 +155,7 @@ def _fold_dataset(dataset_config: dict, raw: pd.DataFrame, fold: dict):
                     fit_start_time=fold["train"][0], fit_end_time=fold["train"][1]
                 )
     dataset_kwargs["handler"] = DataHandlerLP(**handler_kwargs)
-    dataset_kwargs["segments"] = {segment: fold[segment] for segment in _SEGMENTS if segment in fold}
+    dataset_kwargs["segments"] = {segment: fold[segment] for segment in SEGMENTS if segment in fold}
     return init_instance_by_config(dataset_config, default_module="qlib.data.dataset")
 
 
@@ -352,9 +362,16 @@ def evaluate(config_path: str):
     config = YAML(typ="safe", pure=True).load(render_template(config_path))
     sys_config(config, config_path)
     spec = config.get("multi_fold")
-    folds, seeds = _parse_multi_fold(spec)
+    fold_spec, seeds = _parse_multi_fold(spec)
     eval_topks, two_stage = _parse_eval_topks(spec), _parse_two_stage(spec)
     _init_qlib(config)
+    if isinstance(fold_spec, dict):
+        calendar = D.calendar(freq="day")
+        folds = resolve_rolling_folds(fold_spec, calendar)
+        bounds = rolling_date_bounds(folds, fold_spec["label_horizon"], calendar)
+        validate_rolling_dates(config, bounds)
+    else:
+        folds = fold_spec
     logger = get_module_logger("multi_fold_eval")
 
     task = config["task"]
