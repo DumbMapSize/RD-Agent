@@ -1,3 +1,8 @@
+import json
+import pickle
+import struct
+from pathlib import Path
+from shutil import copytree
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -7,12 +12,18 @@ import pytest
 from rdagent.components.coder.CoSTEER.evaluators import CoSTEERMultiFeedback
 from rdagent.components.coder.factor_coder.factor import FactorTask
 from rdagent.core.conf import RD_AGENT_SETTINGS
+from rdagent.core.exception import FactorEmptyError
+from rdagent.core.proposal import HypothesisFeedback, Trace
 from rdagent.scenarios.qlib.developer import factor_runner as factor_runner_module
 from rdagent.scenarios.qlib.developer import model_runner as model_runner_module
 from rdagent.scenarios.qlib.developer.factor_runner import QlibFactorRunner
+from rdagent.scenarios.qlib.developer.feedback import _comparison_evidence
 from rdagent.scenarios.qlib.developer.model_runner import QlibModelRunner
+from rdagent.scenarios.qlib.experiment import factor_experiment as factor_experiment_module
 from rdagent.scenarios.qlib.experiment.factor_experiment import QlibFactorExperiment
 from rdagent.scenarios.qlib.experiment.model_experiment import QlibModelExperiment
+from rdagent.scenarios.qlib.experiment.workspace import QlibFBWorkspace
+from rdagent.scenarios.qlib.proposal.factor_proposal import QlibFactorHypothesis2Experiment
 from rdagent.components.coder.model_coder.model import ModelTask
 
 
@@ -27,6 +38,184 @@ def _factor_frame(name: str, dates: list[str], values: list[float]) -> pd.DataFr
         names=["datetime", "instrument"],
     )
     return pd.DataFrame({name: values}, index=index)
+
+
+@pytest.fixture
+def factor_rounds(monkeypatch, tmp_path):
+    monkeypatch.setattr(RD_AGENT_SETTINGS, "workspace_path", tmp_path / "workspaces")
+    templates = tmp_path / "factor_template"
+    copytree(Path(factor_experiment_module.__file__).with_name("factor_template"), templates)
+    monkeypatch.setattr(factor_experiment_module, "__file__", str(tmp_path / "factor_experiment.py"))
+    provider = tmp_path / "provider"
+    dates = pd.to_datetime(["2026-01-05", "2026-01-06"])
+    symbols = ["SH600000", "SH600001", "SH600002", "SH600003"]
+    config_path = templates / "conf_baseline.yaml"
+    config_path.write_text(config_path.read_text().replace("~/.qlib/qlib_data/cn_data", str(provider)))
+
+    index = pd.MultiIndex.from_product([dates, symbols], names=["datetime", "instrument"])
+    baseline_calls = []
+    failures = set()
+
+    def execute(workspace, qlib_config_name, run_env=None):
+        path = workspace.workspace_path
+        is_baseline = qlib_config_name == "conf_baseline.yaml"
+        if is_baseline:
+            baseline_calls.append(path)
+            if path in failures:
+                return None, "synthetic baseline failed"
+        artifacts = path / "mlruns/experiment/run/artifacts"
+        (artifacts / "portfolio_analysis").mkdir(parents=True)
+        report = pd.DataFrame({"return": [0.02, -0.01], "bench": [0.01, 0.0], "cost": 0.001}, index=dates)
+        report.to_pickle(path / "ret.pkl")
+        report.to_pickle(artifacts / "portfolio_analysis/report_normal_1day.pkl")
+        pd.DataFrame({"score": [4.0, 3.0, 2.0, 1.0] * 2}, index=index).to_pickle(artifacts / "pred.pkl")
+        pd.DataFrame({"label": [0.4, 0.2, -0.2, -0.4] * 2}, index=index).to_pickle(artifacts / "label.pkl")
+        pd.to_pickle({"record": [{"kwargs": {"config": {"strategy": {
+            "class": "TopkDropoutStrategy", "kwargs": {"topk": 20},
+        }}}}]}, artifacts / "task")
+        (artifacts / "multi_fold_summary.json").write_text(json.dumps({
+            "folds": [{"name": "F1"}], "overall": {"rank_ic": 0.2}, "per_fold": {"F1": {"test_dates": 2}},
+        }))
+        return pd.Series({"IC": 0.01 if is_baseline else 0.02}), qlib_config_name
+
+    def factor_data(experiments, **kwargs):
+        experiments = experiments if isinstance(experiments, list) else [experiments]
+        return pd.DataFrame({
+            task.factor_name: ([1.0, 2.0, 3.0, 4.0] if task.factor_name == "second" else [2.0, 4.0, 1.0, 3.0]) * 2
+            for exp in experiments for task in exp.sub_tasks
+        }, index=index)
+
+    monkeypatch.setattr(QlibFBWorkspace, "execute", execute)
+    monkeypatch.setattr(factor_runner_module, "process_factor_data", factor_data)
+    trace = Trace(SimpleNamespace())
+    converter = QlibFactorHypothesis2Experiment()
+
+    def propose(name, history=trace):
+        response = json.dumps({name: {"description": name, "formulation": name, "variables": {}}})
+        return converter.convert_response(response, hypothesis=SimpleNamespace(), trace=history)
+
+    return SimpleNamespace(
+        trace=trace, propose=propose, runner=QlibFactorRunner(trace.scen), baseline_calls=baseline_calls,
+        failures=failures, config_path=config_path, templates=templates, provider=provider,
+    )
+
+
+def _factor_feedback(decision):
+    return HypothesisFeedback("", "", "", "", decision=decision)
+
+
+def test_factor_rounds_reuse_empty_baseline_and_keep_accepted_sota(factor_rounds):
+    rounds = factor_rounds
+    first = rounds.runner.develop(rounds.propose("first"))
+    baseline = first.based_experiments[0]
+    workspace = baseline.experiment_workspace.workspace_path
+    assert baseline.stdout == "conf_baseline.yaml"
+    saved_baseline = pickle.dumps(baseline)
+    rounds.trace.hist.append((first, _factor_feedback(False)))
+
+    second = rounds.runner.develop(rounds.propose("second"))
+    assert second.based_experiments == [baseline]
+    assert rounds.baseline_calls == [workspace]
+    comparison = json.loads(_comparison_evidence(second, second.based_experiments[-1]).rsplit("\n", 1)[-1])
+    assert comparison["Aligned_samples"] == dict.fromkeys(
+        ("benchmark_and_dates", "prediction_index", "labels", "topk", "multi_fold_spec"), True,
+    )
+    for side in ("Current", "SOTA"):
+        assert all(isinstance(comparison[side][key], dict) for key in ("portfolio", "prediction", "topk_labels", "multi_fold"))
+    assert rounds.propose("unrelated", Trace(rounds.trace.scen)).based_experiments[0] is not baseline
+    rounds.trace.hist.append((second, _factor_feedback(False)))
+
+    resumed = pickle.loads(pickle.dumps(rounds.trace))
+    first, second = [exp for exp, _ in resumed.hist]
+    baseline = first.based_experiments[0]
+    assert second.based_experiments[0] is baseline
+    third = rounds.propose("third", resumed)
+    assert third.based_experiments == [baseline]
+    # Once a factor is promoted, the next round compares against it.
+    resumed.hist[-1] = second, _factor_feedback(True)
+    third = rounds.runner.develop(rounds.propose("third", resumed))
+    assert third.based_experiments == [baseline, second]
+    assert rounds.baseline_calls == [workspace]
+    assert pickle.dumps(baseline) == saved_baseline
+
+
+def test_factor_rounds_reuse_baseline_after_daily_provider_append(factor_rounds):
+    rounds = factor_rounds
+    calendar = rounds.provider / "calendars/day.txt"
+    instruments = rounds.provider / "instruments/csi300.txt"
+    calendar.parent.mkdir(parents=True)
+    instruments.parent.mkdir()
+    calendar.write_text("2026-09-14\n")
+    instruments.write_text("SH600000\t2026-09-14\t2026-09-14\n")
+    closes = [rounds.provider / "features" / code / "close.day.bin" for code in ("sh600000", "sh000300")]
+    for close in closes:
+        close.parent.mkdir(parents=True)
+        close.write_bytes(struct.pack("<ff", 0, 10))
+    first = rounds.runner.develop(rounds.propose("first"))
+    baseline = first.based_experiments[0]
+    rounds.trace.hist.append((first, _factor_feedback(False)))
+
+    with calendar.open("a") as stream:
+        stream.write("2026-09-15\n")
+    instruments.write_text("SH600000\t2026-09-14\t2026-09-15\n")
+    for close in closes:
+        with close.open("ab") as stream:
+            stream.write(struct.pack("<f", 11))
+
+    second = rounds.runner.develop(rounds.propose("second"))
+    assert second.based_experiments[0] is baseline
+    assert rounds.baseline_calls == [baseline.experiment_workspace.workspace_path]
+
+
+@pytest.mark.parametrize("change", [
+    "config", "support_template",
+    "missing_ret", "corrupt_ret", "missing_report", "corrupt_report", "duplicate_report",
+    "missing_prediction", "missing_summary", "corrupt_summary", "failed_baseline",
+])
+def test_factor_rounds_rerun_baseline_when_reuse_checks_fail(factor_rounds, change):
+    rounds = factor_rounds
+    first = rounds.propose("first")
+    baseline = first.based_experiments[0]
+    path = baseline.experiment_workspace.workspace_path
+    artifacts = path / "mlruns/experiment/run/artifacts"
+    report = artifacts / "portfolio_analysis/report_normal_1day.pkl"
+    if change == "failed_baseline":
+        rounds.failures.add(path)
+        with pytest.raises(FactorEmptyError, match="synthetic baseline failed"):
+            rounds.runner.develop(first)
+        assert baseline.result is None
+    else:
+        rounds.runner.develop(first)
+        assert baseline.result is not None
+    rounds.trace.hist.append((first, _factor_feedback(False)))
+
+    if change == "config":
+        rounds.config_path.write_text(rounds.config_path.read_text().replace("max_depth: 5", "max_depth: 4"))
+    elif change == "support_template":
+        with (rounds.templates / "qlib_static_safe_loader.py").open("a") as stream:
+            stream.write("\n# revised loader\n")
+    elif change == "missing_ret":
+        (path / "ret.pkl").unlink()
+    elif change == "corrupt_ret":
+        (path / "ret.pkl").write_bytes(b"bad pickle")
+    elif change == "missing_report":
+        report.unlink()
+    elif change == "corrupt_report":
+        report.write_bytes(b"bad pickle")
+    elif change == "duplicate_report":
+        copytree(artifacts, path / "mlruns/experiment/other/artifacts")
+    elif change == "missing_prediction":
+        (artifacts / "pred.pkl").unlink()
+    elif change == "missing_summary":
+        (artifacts / "multi_fold_summary.json").unlink()
+    elif change == "corrupt_summary":
+        (artifacts / "multi_fold_summary.json").write_text('{"folds": []}')
+
+    second = rounds.runner.develop(rounds.propose("second"))
+    replacement = second.based_experiments[0]
+    assert replacement is not baseline
+    assert replacement.result is not None
+    assert rounds.baseline_calls == [path, replacement.experiment_workspace.workspace_path]
 
 
 def test_factor_runner_preserves_sota_rows_when_new_factor_is_sparse(monkeypatch, tmp_path) -> None:

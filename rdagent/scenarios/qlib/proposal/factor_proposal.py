@@ -4,12 +4,44 @@ from typing import List, Tuple
 from rdagent.components.coder.factor_coder.factor import FactorExperiment, FactorTask
 from rdagent.components.proposal import FactorHypothesis2Experiment, FactorHypothesisGen
 from rdagent.core.proposal import Hypothesis, Scenario, Trace
+from rdagent.scenarios.qlib.developer.feedback import _experiment_evidence
 from rdagent.scenarios.qlib.experiment.factor_experiment import QlibFactorExperiment
 from rdagent.scenarios.qlib.experiment.model_experiment import QlibModelExperiment
 from rdagent.scenarios.qlib.experiment.quant_experiment import QlibQuantScenario
+from rdagent.scenarios.qlib.experiment.workspace import QlibFBWorkspace
 from rdagent.utils.agent.tpl import T
 
 QlibFactorHypothesis = Hypothesis
+
+
+def _reusable_factor_baseline(trace: Trace, workspace: QlibFBWorkspace) -> QlibFactorExperiment | None:
+    """Reuse the trace's evaluated baseline, independent of daily provider updates."""
+    checked: set[int] = set()
+    for experiment, _ in reversed(trace.hist):
+        if not isinstance(experiment, QlibFactorExperiment) or not experiment.based_experiments:
+            continue
+        baseline = experiment.based_experiments[0]
+        if (
+            not isinstance(baseline, QlibFactorExperiment)
+            or baseline.sub_tasks
+            or baseline.result is None
+            or id(baseline) in checked
+        ):
+            continue
+        checked.add(id(baseline))
+        if baseline.experiment_workspace.file_dict != workspace.file_dict:
+            continue
+        evidence = _experiment_evidence(baseline)
+        if not all(isinstance(evidence.get(key), dict) for key in ("portfolio", "prediction", "topk_labels")):
+            continue
+        summary = evidence.get("multi_fold", {})
+        if not (
+            isinstance(summary.get("folds"), list) and summary["folds"]
+            and all(isinstance(summary.get(key), dict) and summary[key] for key in ("overall", "per_fold"))
+        ):
+            continue
+        return baseline
+    return None
 
 
 class QlibFactorHypothesisGen(FactorHypothesisGen):
@@ -109,14 +141,14 @@ class QlibFactorHypothesis2Experiment(FactorHypothesis2Experiment):
                 )
             )
 
-        based_experiments = [QlibFactorExperiment(sub_tasks=[])] + [
+        accepted_experiments = [
             t[0] for t in trace.hist if t[1] and isinstance(t[0], FactorExperiment)
         ]
 
         unique_tasks = []
         for task in tasks:
             duplicate = False
-            for based_exp in based_experiments:
+            for based_exp in accepted_experiments:
                 if isinstance(based_exp, QlibModelExperiment):
                     continue
                 for index, sub_task in enumerate(based_exp.sub_tasks):
@@ -131,8 +163,9 @@ class QlibFactorHypothesis2Experiment(FactorHypothesis2Experiment):
             if not duplicate:
                 unique_tasks.append(task)
 
-        return QlibFactorExperiment(
-            unique_tasks,
-            based_experiments=based_experiments,
-            hypothesis=hypothesis,
-        )
+        experiment = QlibFactorExperiment(unique_tasks, hypothesis=hypothesis)
+        baseline = _reusable_factor_baseline(trace, experiment.experiment_workspace)
+        if baseline is None:
+            baseline = QlibFactorExperiment(sub_tasks=[])
+        experiment.based_experiments = [baseline, *accepted_experiments]
+        return experiment
