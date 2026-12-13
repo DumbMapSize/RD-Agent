@@ -1,4 +1,5 @@
 import os
+import stat
 import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -48,6 +49,7 @@ class RDAgentLog(SingletonBaseClass):
 
     # Thread-/coroutine-local tag;  In Linux forked subprocess, it will be copied to the subprocess.
     _tag_ctx: ContextVar[str] = ContextVar("_tag_ctx", default="")
+    _log_only: ContextVar[frozenset[str]] = ContextVar("_log_only", default=frozenset())
 
     @property
     def _tag(self) -> str:  # Get current tag
@@ -81,6 +83,25 @@ class RDAgentLog(SingletonBaseClass):
             # Restore previous tag (thread/coroutine safe)
             self._tag_ctx.reset(token)
 
+    @contextmanager
+    def execution_log_only(self, *tags: str) -> Generator[None, None, None]:
+        """Keep these events out of the workflow's per-object pickle storage."""
+        token = self._log_only.set(self._log_only.get().union(tags))
+        try:
+            yield
+        finally:
+            self._log_only.reset(token)
+
+    @staticmethod
+    def console_writes_to_file() -> bool:
+        """A terminal or pipe does not establish that the console log is retained."""
+        stream = sys.stdout if LOG_SETTINGS.format_console is not None else sys.stderr
+        try:
+            target = os.fstat(stream.fileno())
+        except (AttributeError, OSError, ValueError):
+            return False
+        return stat.S_ISREG(target.st_mode) and target.st_nlink > 0
+
     def set_storages_path(self, path: str | Path) -> None:
         for storage in [self.storage] + self.other_storages:
             if hasattr(storage, "path"):
@@ -106,14 +127,23 @@ class RDAgentLog(SingletonBaseClass):
         return pid_chain
 
     def log_object(self, obj: object, *, tag: str = "") -> None:
+        storages = [self.storage] + self.other_storages
+        if tag in self._log_only.get():
+            # Chat requests and replies are logged by the backend, including cache hits.
+            if tag != "debug_llm":
+                self.info(f"{self._tag} {tag}: {obj}")
+            storages = self.other_storages
+            if not storages:
+                return
         tag = f"{self._tag}.{tag}.{self.get_pids()}".strip(".")
 
-        for storage in [self.storage] + self.other_storages:
+        for storage in storages:
             storage.log(obj, tag=tag)
 
     def _log(self, level: str, msg: str, *, tag: str = "", raw: bool = False) -> None:
         caller_info = get_caller_info(level=3)
-        tag = f"{self._tag}.{tag}.{self.get_pids()}".strip(".")
+        if tag == "llm_messages" and self._log_only.get():
+            msg = f"[{Path(self.storage.path).name}/{self._tag} pid={os.getpid()}] {msg}"
 
         if raw:
             logger.remove()

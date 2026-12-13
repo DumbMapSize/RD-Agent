@@ -24,6 +24,7 @@ from rdagent.core.proposal import (
 from rdagent.core.scenario import Scenario
 from rdagent.core.utils import import_class
 from rdagent.log import rdagent_logger as logger
+from rdagent.oai.llm_conf import LLM_SETTINGS
 from rdagent.scenarios.qlib.proposal.quant_proposal import QuantTrace
 
 
@@ -181,7 +182,11 @@ def main(
     else:
         quant_loop.plan.pop("external_knowledge", None)
 
-    asyncio.run(quant_loop.run(step_n=step_n, loop_n=loop_n, all_duration=all_duration))
+    log_only = ["token_cost", "time_info"]
+    if LLM_SETTINGS.log_llm_chat_content and logger.console_writes_to_file():
+        log_only.append("debug_llm")
+    with logger.execution_log_only(*log_only):
+        asyncio.run(quant_loop.run(step_n=step_n, loop_n=loop_n, all_duration=all_duration))
 
 
 if __name__ == "__main__":

@@ -1,13 +1,17 @@
 import pickle
+import sys
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+from loguru import logger as console_logger
 
 from rdagent.app.qlib_rd_loop import quant as quant_module
 from rdagent.core.conf import RD_AGENT_SETTINGS
 from rdagent.log import rdagent_logger
+from rdagent.log.conf import LOG_SETTINGS
 from rdagent.log.storage import FileStorage
 from rdagent.scenarios.qlib.experiment import quant_experiment, utils
 from rdagent.scenarios.qlib.experiment.quant_experiment import QlibQuantScenario
@@ -46,6 +50,48 @@ def test_quant_probe_lifetime_and_background_rendering(tmp_path, monkeypatch):
     with pytest.raises(TimeoutError):
         scenario.background("factor")
     assert not list(root.iterdir())
+
+
+@pytest.mark.parametrize("chat_logging, captured", [(True, True), (True, False), (False, True)])
+def test_fin_quant_records_statistics_without_duplicate_pickles(tmp_path, monkeypatch, chat_logging, captured):
+    monkeypatch.setattr(rdagent_logger, "storage", FileStorage(tmp_path))
+    monkeypatch.setattr(quant_module.LLM_SETTINGS, "log_llm_chat_content", chat_logging)
+    monkeypatch.setattr(LOG_SETTINGS, "format_console", None)
+    console = []
+
+    async def interrupted(**kwargs):
+        with rdagent_logger.tag("Loop_2.coding"):
+            if chat_logging:
+                rdagent_logger.info("sample reply", tag="llm_messages")
+            rdagent_logger.log_object({"user": "already logged"}, tag="debug_llm")
+            rdagent_logger.log_object({"prompt_tokens": 42}, tag="token_cost")
+            rdagent_logger.log_object({"start_time": 12}, tag="time_info")
+            rdagent_logger.log_object({"decision": False}, tag="feedback")
+        raise TimeoutError
+
+    scenario = SimpleNamespace(refresh_source_data=lambda: None)
+    loop = SimpleNamespace(trace=SimpleNamespace(scen=scenario), plan={}, run=interrupted)
+    monkeypatch.setattr(quant_module.QuantRDLoop, "load", lambda *args, **kwargs: loop)
+    sink = console_logger.add(console.append, format="{message}")
+    try:
+        with (tmp_path / "execution.log").open("w") as stream, monkeypatch.context() as patch:
+            patch.setattr(sys, "stderr", stream if captured else StringIO())
+            with pytest.raises(TimeoutError):
+                quant_module.main(path="checkpoint")
+    finally:
+        console_logger.remove(sink)
+
+    expected = ["feedback"] if chat_logging and captured else ["debug_llm", "feedback"]
+    assert sorted(p.parent.parent.name for p in tmp_path.rglob("*.pkl")) == expected
+    if chat_logging:
+        assert any(f"{tmp_path.name}/Loop_2.coding pid=" in msg and "sample reply" in msg for msg in console)
+    assert any("Loop_2.coding" in msg and "prompt_tokens" in msg and "42" in msg for msg in console)
+    assert any("start_time" in msg and "12" in msg for msg in console)
+    assert not any("already logged" in msg for msg in console)
+
+    # A separate replay need not have a captured execution log.
+    rdagent_logger.log_object({"user": "replay"}, tag="debug_llm")
+    assert len(list((tmp_path / "debug_llm").rglob("*.pkl"))) == 1
 
 
 def test_only_research_templates_and_structured_records_are_persisted(tmp_path, monkeypatch):
