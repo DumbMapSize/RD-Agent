@@ -129,8 +129,8 @@ class RDAgentLog(SingletonBaseClass):
     def log_object(self, obj: object, *, tag: str = "") -> None:
         storages = [self.storage] + self.other_storages
         if tag in self._log_only.get():
-            # Chat requests and replies are logged by the backend, including cache hits.
-            if tag != "debug_llm":
+            # The backend already logs chat messages (including cache hits) and LiteLLM settings.
+            if tag not in ("debug_llm", "LITELLM_SETTINGS"):
                 self.info(f"{self._tag} {tag}: {obj}")
             storages = self.other_storages
             if not storages:

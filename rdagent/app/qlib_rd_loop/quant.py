@@ -63,34 +63,24 @@ class QuantRDLoop(RDLoop):
 
     def __init__(self, PROP_SETTING: BasePropSetting):
         scen: Scenario = import_class(PROP_SETTING.scen)()
-        logger.log_object(scen, tag="scenario")
 
         self.hypothesis_gen: HypothesisGen = import_class(PROP_SETTING.quant_hypothesis_gen)(scen)
-        logger.log_object(self.hypothesis_gen, tag="quant hypothesis generator")
 
         self.factor_hypothesis2experiment: Hypothesis2Experiment = import_class(
             PROP_SETTING.factor_hypothesis2experiment
         )()
-        logger.log_object(self.factor_hypothesis2experiment, tag="factor hypothesis2experiment")
         self.model_hypothesis2experiment: Hypothesis2Experiment = import_class(
             PROP_SETTING.model_hypothesis2experiment
         )()
-        logger.log_object(self.model_hypothesis2experiment, tag="model hypothesis2experiment")
 
         self.factor_coder: Developer = import_class(PROP_SETTING.factor_coder)(scen)
-        logger.log_object(self.factor_coder, tag="factor coder")
         self.model_coder: Developer = import_class(PROP_SETTING.model_coder)(scen)
-        logger.log_object(self.model_coder, tag="model coder")
 
         self.factor_runner: Developer = import_class(PROP_SETTING.factor_runner)(scen)
-        logger.log_object(self.factor_runner, tag="factor runner")
         self.model_runner: Developer = import_class(PROP_SETTING.model_runner)(scen)
-        logger.log_object(self.model_runner, tag="model runner")
 
         self.factor_summarizer: Experiment2Feedback = import_class(PROP_SETTING.factor_summarizer)(scen)
-        logger.log_object(self.factor_summarizer, tag="factor summarizer")
         self.model_summarizer: Experiment2Feedback = import_class(PROP_SETTING.model_summarizer)(scen)
-        logger.log_object(self.model_summarizer, tag="model summarizer")
 
         self.plan: dict[str, Any] = {}
         self.trace = QuantTrace(scen=scen)
@@ -169,23 +159,22 @@ def main(
     if checkout_path is not None:
         checkout = Path(checkout_path)
 
-    if path is None:
-        quant_loop = QuantRDLoop(QUANT_PROP_SETTING)
-    else:
-        quant_loop = QuantRDLoop.load(path, checkout=checkout, replace_timer=replace_timer)
-        quant_loop.trace.scen.refresh_source_data()
-
-    if not hasattr(quant_loop, "plan") or quant_loop.plan is None:
-        quant_loop.plan = {}
-    if knowledge_file is not None:
-        quant_loop.plan["external_knowledge"] = _load_external_knowledge_file(knowledge_file)
-    else:
-        quant_loop.plan.pop("external_knowledge", None)
-
-    log_only = ["token_cost", "time_info"]
+    log_only = ["token_cost", "time_info", "LITELLM_SETTINGS"]
     if LLM_SETTINGS.log_llm_chat_content and logger.console_writes_to_file():
         log_only.append("debug_llm")
     with logger.execution_log_only(*log_only):
+        if path is None:
+            quant_loop = QuantRDLoop(QUANT_PROP_SETTING)
+        else:
+            quant_loop = QuantRDLoop.load(path, checkout=checkout, replace_timer=replace_timer)
+            quant_loop.trace.scen.refresh_source_data()
+
+        if not hasattr(quant_loop, "plan") or quant_loop.plan is None:
+            quant_loop.plan = {}
+        if knowledge_file is not None:
+            quant_loop.plan["external_knowledge"] = _load_external_knowledge_file(knowledge_file)
+        else:
+            quant_loop.plan.pop("external_knowledge", None)
         asyncio.run(quant_loop.run(step_n=step_n, loop_n=loop_n, all_duration=all_duration))
 
 

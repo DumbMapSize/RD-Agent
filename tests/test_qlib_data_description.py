@@ -52,6 +52,25 @@ def test_quant_probe_lifetime_and_background_rendering(tmp_path, monkeypatch):
     assert not list(root.iterdir())
 
 
+def test_quant_initialization_keeps_components_in_loop_not_standalone_pickles(tmp_path, monkeypatch):
+    monkeypatch.setattr(rdagent_logger, "storage", FileStorage(tmp_path))
+    monkeypatch.setattr(quant_module, "import_class", lambda name: lambda *args: SimpleNamespace(name=name))
+    monkeypatch.setattr(quant_module, "QuantTrace", SimpleNamespace)
+
+    async def run(loop, **kwargs):
+        assert loop.trace.scen.name == quant_module.QUANT_PROP_SETTING.scen
+        assert loop.factor_coder.name == quant_module.QUANT_PROP_SETTING.factor_coder
+        assert loop.model_runner.name == quant_module.QUANT_PROP_SETTING.model_runner
+        rdagent_logger.log_object({"chat_model": "test"}, tag="LITELLM_SETTINGS")
+        with rdagent_logger.tag("Loop_0.coding.evo_loop_0"):
+            rdagent_logger.log_object(["code"], tag="evolving code")
+            rdagent_logger.log_object(["feedback"], tag="evolving feedback")
+
+    monkeypatch.setattr(quant_module.QuantRDLoop, "run", run)
+    quant_module.main()
+    assert sorted(p.parent.parent.name for p in tmp_path.rglob("*.pkl")) == ["evolving code", "evolving feedback"]
+
+
 @pytest.mark.parametrize("chat_logging, captured", [(True, True), (True, False), (False, True)])
 def test_fin_quant_records_statistics_without_duplicate_pickles(tmp_path, monkeypatch, chat_logging, captured):
     monkeypatch.setattr(rdagent_logger, "storage", FileStorage(tmp_path))
