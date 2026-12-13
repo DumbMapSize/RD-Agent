@@ -165,7 +165,9 @@ class QlibFactorHypothesis2Experiment(FactorHypothesis2Experiment):
 
         experiment = QlibFactorExperiment(unique_tasks, hypothesis=hypothesis)
         baseline = _reusable_factor_baseline(trace, experiment.experiment_workspace)
-        if baseline is None:
+        # With an accepted factor the runner compares against the last SOTA;
+        # a new empty baseline would never be executed.
+        if baseline is None and (not accepted_experiments or not isinstance(trace.scen, QlibQuantScenario)):
             baseline = QlibFactorExperiment(sub_tasks=[])
-        experiment.based_experiments = [baseline, *accepted_experiments]
+        experiment.based_experiments = [baseline, *accepted_experiments] if baseline is not None else accepted_experiments
         return experiment

@@ -133,6 +133,17 @@ class RDAT:
         )
         while "\n\n\n" in rendered:
             rendered = rendered.replace("\n\n\n", "\n\n")
+        # These are intermediate fragments, not independent research prompts.
+        if self.uri in {
+            "utils.prompts:filter_redundant_text.system",
+            "utils.prompts:filter_redundant_text.user",
+            "scenarios.data_science.share:scen.cache_path",
+        } or (
+            self.uri.startswith("scenarios.qlib.experiment.prompts:qlib_")
+            and self.uri.endswith(("_background", "_interface", "_output_format", "_simulator",
+                                    "_rich_style_description", "_experiment_setting"))
+        ):
+            return rendered
         logger.log_object(
             obj={
                 "uri": self.uri,

@@ -22,6 +22,7 @@ from rdagent.scenarios.qlib.developer.model_runner import QlibModelRunner
 from rdagent.scenarios.qlib.experiment import factor_experiment as factor_experiment_module
 from rdagent.scenarios.qlib.experiment.factor_experiment import QlibFactorExperiment
 from rdagent.scenarios.qlib.experiment.model_experiment import QlibModelExperiment
+from rdagent.scenarios.qlib.experiment.quant_experiment import QlibQuantScenario
 from rdagent.scenarios.qlib.experiment.workspace import QlibFBWorkspace
 from rdagent.scenarios.qlib.proposal.factor_proposal import QlibFactorHypothesis2Experiment
 from rdagent.components.coder.model_coder.model import ModelTask
@@ -137,6 +138,22 @@ def test_factor_rounds_reuse_empty_baseline_and_keep_accepted_sota(factor_rounds
     assert third.based_experiments == [baseline, second]
     assert rounds.baseline_calls == [workspace]
     assert pickle.dumps(baseline) == saved_baseline
+
+
+def test_quant_accepted_sota_needs_no_unused_replacement_baseline(factor_rounds):
+    rounds = factor_rounds
+    trace = Trace(object.__new__(QlibQuantScenario))
+    first = rounds.runner.develop(rounds.propose("first", trace))
+    trace.hist.append((first, _factor_feedback(True)))
+    rounds.config_path.write_text(rounds.config_path.read_text() + "\n# changed template\n")
+    before = set(RD_AGENT_SETTINGS.workspace_path.iterdir())
+    second = rounds.propose("second", trace)
+    assert second.based_experiments == [first]
+    assert set(RD_AGENT_SETTINGS.workspace_path.iterdir()) - before == {second.experiment_workspace.workspace_path}
+    rounds.runner.develop(second)
+    assert len(rounds.baseline_calls) == 1
+    frame = pd.read_parquet(second.experiment_workspace.workspace_path / "combined_factors_df.parquet")
+    assert list(frame.columns.get_level_values(1)) == ["first", "second"]
 
 
 def test_factor_rounds_reuse_baseline_after_daily_provider_append(factor_rounds):

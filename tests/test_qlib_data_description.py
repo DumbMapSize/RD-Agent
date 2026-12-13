@@ -1,11 +1,67 @@
 import pickle
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from rdagent.app.qlib_rd_loop import quant as quant_module
+from rdagent.core.conf import RD_AGENT_SETTINGS
+from rdagent.log import rdagent_logger
+from rdagent.log.storage import FileStorage
 from rdagent.scenarios.qlib.experiment import quant_experiment, utils
 from rdagent.scenarios.qlib.experiment.quant_experiment import QlibQuantScenario
+from rdagent.utils.agent.tpl import T
+
+
+def test_quant_probe_lifetime_and_background_rendering(tmp_path, monkeypatch):
+    root = tmp_path / "workspaces"
+    monkeypatch.setattr(RD_AGENT_SETTINGS, "workspace_path", root)
+    monkeypatch.setattr(rdagent_logger, "storage", FileStorage(tmp_path / "trace"))
+    probes = []
+
+    def probe(kind, path):
+        assert (Path(path) / "runtime_info.py").is_file()
+        probes.append(kind)
+        return SimpleNamespace(get_truncated_stdout=lambda: kind)
+
+    for kind in ("factor", "model"):
+        env = SimpleNamespace(run=lambda entry, path, env, kind=kind: probe(kind, path))
+        monkeypatch.setattr(quant_experiment, f"get_{kind}_env", lambda env=env: env)
+
+    scenario = object.__new__(QlibQuantScenario)
+    background = scenario.background()
+    assert probes == ["factor", "model"]
+    assert not list(root.iterdir())
+    assert not list((tmp_path / "trace").rglob("*.pkl"))
+    assert scenario.background("factor") in background
+    assert scenario.background("model") in background
+    assert probes == ["factor", "model"] * 2
+    assert not list((tmp_path / "trace").rglob("*.pkl"))
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(quant_experiment, "get_factor_env", lambda: SimpleNamespace(run=timeout))
+    with pytest.raises(TimeoutError):
+        scenario.background("factor")
+    assert not list(root.iterdir())
+
+
+def test_only_research_templates_and_structured_records_are_persisted(tmp_path, monkeypatch):
+    monkeypatch.setattr(rdagent_logger, "storage", FileStorage(tmp_path))
+    with rdagent_logger.tag("Loop_2"):
+        for tag in ("time_info", "token_cost", "debug_llm", "feedback", "Qlib_execute_log"):
+            rdagent_logger.log_object({"value": 42}, tag=tag)
+        assert T("utils.prompts:filter_redundant_text.user").r(stdout="test")
+        assert T("scenarios.data_science.share:scen.cache_path").r()
+        rendered = T("scenarios.qlib.prompts:factor_experiment_output_format").r()
+    files = list(tmp_path.rglob("*.pkl"))
+    assert sorted(p.parent.parent.name for p in files) == [
+        "Qlib_execute_log", "debug_llm", "debug_tpl", "feedback", "time_info", "token_cost",
+    ]
+    template = next(p for p in files if p.parent.parent.name == "debug_tpl")
+    assert pickle.loads(template.read_bytes())["rendered"] == rendered
 
 
 def test_refresh_source_data_reads_current_docs_without_rebuilding_data(tmp_path, monkeypatch):

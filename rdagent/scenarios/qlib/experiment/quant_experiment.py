@@ -46,27 +46,22 @@ class QlibQuantScenario(Scenario):
 
     def background(self, tag=None) -> str:
         assert tag in [None, "factor", "model"]
-        quant_background = "The background of the scenario is as follows:\n" + T(".prompts:qlib_quant_background").r(
-            runtime_environment=self.get_runtime_environment(),
-        )
-        factor_background = "This time, I need your help with the research and development of the factor. The background of the factor scenario is as follows:\n" + T(
-            ".prompts:qlib_factor_background"
-        ).r(
-            runtime_environment=self.get_runtime_environment(tag="factor"),
-        )
-        model_background = "This time, I need your help with the research and development of the model. The background of the model scenario is as follows:\n" + T(
-            ".prompts:qlib_model_background"
-        ).r(
-            runtime_environment=self.get_runtime_environment(tag="model"),
-        )
 
-        # TODO: There are some issues here
-        if tag is None:
-            return quant_background + "\n" + factor_background + "\n" + model_background
-        elif tag == "factor":
-            return factor_background
-        else:
-            return model_background
+        def render(action: str, runtime: str) -> str:
+            prefix = (
+                f"This time, I need your help with the research and development of the {action}. "
+                f"The background of the {action} scenario is as follows:\n"
+            )
+            return prefix + T(f".prompts:qlib_{action}_background").r(runtime_environment=runtime)
+
+        if tag is not None:
+            return render(tag, self.get_runtime_environment(tag=tag))
+        factor = self.get_runtime_environment(tag="factor")
+        model = self.get_runtime_environment(tag="model")
+        quant_background = "The background of the scenario is as follows:\n" + T(".prompts:qlib_quant_background").r(
+            runtime_environment=self._combined_runtime(factor, model),
+        )
+        return "\n".join([quant_background, render("factor", factor), render("model", model)])
 
     def refresh_source_data(self) -> None:
         self._source_data = deepcopy(get_data_folder_intro())
@@ -176,30 +171,14 @@ class QlibQuantScenario(Scenario):
         elif action == "factor" or action == "model":
             return common_description(action) + interface(action) + output(action) + simulator(action)
 
+    @staticmethod
+    def _combined_runtime(factor: str, model: str) -> str:
+        return f"=== [Environment to generate the factors] ===\n{factor.strip()}\n\n=== [Environment to train the models] ===\n{model.strip()}"
+
     def get_runtime_environment(self, tag: str = None) -> str:
         assert tag in [None, "factor", "model"]
-
-        if tag is None or tag == "factor":
-            # Use factor env to get the runtime environment
-            factor_env = get_factor_env()
-            factor_stdout = get_runtime_environment_by_env(env=factor_env)
-            if tag == "factor":
-                stdout = factor_stdout
-
-        if tag is None or tag == "model":
-            # Use model env to get the runtime environment
-            model_env = get_model_env()
-            model_stdout = get_runtime_environment_by_env(env=model_env)
-            if tag == "model":
-                stdout = model_stdout
-
-        if tag is None:
-            # Combine the outputs from both environments
-            stdout = (
-                "=== [Environment to generate the factors] ===\n"
-                + factor_stdout.strip()
-                + "\n\n=== [Environment to train the models] ===\n"
-                + model_stdout.strip()
-            )
-
-        return stdout
+        if tag == "factor":
+            return get_runtime_environment_by_env(env=get_factor_env())
+        if tag == "model":
+            return get_runtime_environment_by_env(env=get_model_env())
+        return self._combined_runtime(self.get_runtime_environment("factor"), self.get_runtime_environment("model"))

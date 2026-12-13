@@ -7,9 +7,11 @@ from rdagent.utils.env import Env
 def get_runtime_environment_by_env(env: Env) -> str:
     implementation = FBWorkspace()
     fname = "runtime_info.py"
-    implementation.inject_files(**{fname: (Path(__file__).absolute().resolve().parent / "runtime_info.py").read_text()})
-    stdout = implementation.execute(env=env, entry=f"python {fname}")
-    return stdout
+    try:
+        implementation.inject_files(**{fname: Path(__file__).with_name(fname).read_text()})
+        return implementation.execute(env=env, entry=f"python {fname}")
+    finally:
+        implementation.clear()
 
 
 def check_runtime_environment(env: Env) -> str:
