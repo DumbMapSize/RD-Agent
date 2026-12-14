@@ -42,6 +42,9 @@ class QlibFactorScenario(Scenario):
     def background(self) -> str:
         return self._background
 
+    def refresh_source_data(self) -> None:
+        self._source_data = get_data_folder_intro()
+
     def get_source_data_desc(self, task: Task | None = None) -> str:
         return self._source_data
 

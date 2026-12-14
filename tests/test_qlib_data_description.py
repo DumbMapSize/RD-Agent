@@ -199,3 +199,143 @@ def test_quant_resume_refreshes_shared_scenario_before_running(monkeypatch):
     assert reads == [True]
     assert loop.trace.hist == ["accepted experiment"]
     assert pickle.loads(checkpoint).trace.scen.get_source_data_desc() == "checkpoint data description"
+
+
+@pytest.fixture
+def source_bundle(tmp_path, monkeypatch):
+    import json
+    from rdagent.scenarios.qlib.experiment.factor_data_template import generate
+
+    root = tmp_path / "provider"
+    (root / "panels").mkdir(parents=True)
+    (root / "metadata").mkdir()
+    monkeypatch.setenv("QLIB_DATA_DIR", str(root))
+    monkeypatch.setenv("QLIB_OUTPUT_DIR", str(tmp_path / "out"))
+    codes = ["SH000300", "SH000903", "SH000905", *[f"SH{600000+i}" for i in range(110)]]
+    index = pd.MultiIndex.from_product([pd.to_datetime(["2011-12-30", "2013-04-01", "2013-04-02", "2020-01-01"]),
+                                        codes], names=["datetime", "instrument"]).delete(230)
+    pv = pd.DataFrame(1, index=index, columns=generate.PV, dtype="float32")
+    basic = pd.DataFrame(2, index=generate.equities(index), columns=generate.BASIC)
+    industry = pd.DataFrame({"industry_code": "C01", "industry_name": "测试", "industry_id": 123,
+                             "industry_update_date": pd.Timestamp("2011-01-01")}, index=basic.index)
+    industry["industry_id"] = industry["industry_id"].astype("Int32")
+    industry.iloc[0, 2] = pd.NA
+    for name, data in (("basic", basic), ("industry", industry)):
+        data.to_parquet(root / f"panels/daily_{name}.parquet")
+    for name in ("schema", "audit"):
+        (root / f"metadata/tier1_{name}.json").write_text(json.dumps(
+            {"schema_version": 2, "generation": "g", "rows": len(basic), "status": "review"}))
+    monkeypatch.setattr(generate.qlib, "init", lambda provider_uri: None)
+    monkeypatch.setattr(generate, "D", SimpleNamespace(
+        instruments=lambda: "all", features=lambda *a, **kw: pv.loc[kw.get("start_time"):kw.get("end_time")].swaplevel()))
+    full, debug = tmp_path / "full", tmp_path / "debug"
+    monkeypatch.setattr(utils.FACTOR_COSTEER_SETTINGS, "data_folder", str(full))
+    monkeypatch.setattr(utils.FACTOR_COSTEER_SETTINGS, "data_folder_debug", str(debug))
+    return generate, root, full, debug, pv
+
+
+def test_generate_publish_and_stable_description(source_bundle, monkeypatch):
+    generate, root, full, debug, pv = source_bundle
+
+    def run(local_path, entry, env):
+        generate.generate(local_path)
+        return SimpleNamespace(exit_code=0)
+
+    monkeypatch.setattr(utils, "QlibCondaEnv", lambda conf: SimpleNamespace(prepare=lambda: None, run=run))
+    full.mkdir()
+    (full / "obsolete.tmp").touch()
+    utils.generate_data_folder_from_qlib()
+    for folder, source in ((full, pv), (debug, pv.loc["2012-01-01":"2019-12-31"])):
+        assert {p.name for p in folder.iterdir()} == {"daily_pv.h5", "daily_basic.h5", "daily_industry.h5", "README.md"}
+        if folder == debug:
+            symbols = source.index.get_level_values("instrument")
+            source = source[symbols.isin(symbols.unique()[:100])]
+        pd.testing.assert_frame_equal(pd.read_hdf(folder / "daily_pv.h5", "data"), source)
+        for panel in generate.PANELS:
+            path = folder / f"{panel}.h5"
+            actual = pd.read_hdf(path, "data")
+            assert actual.index.equals(generate.equities(source.index))
+            assert list(actual) == generate.PANELS[panel]
+            if panel == "daily_basic":
+                assert actual.dtypes.eq("float32").all()
+            else:
+                assert actual.dtypes.astype(str).to_dict() == generate.INDUSTRY
+            assert utils.get_file_desc(path) == utils.get_file_desc(path)
+            assert all(f"{k}: {v}" in utils.get_file_desc(path) for k, v in actual.dtypes.items())
+    original = (full / "daily_pv.h5").read_bytes()
+    for code in (2, 0):
+        monkeypatch.setattr(utils, "QlibCondaEnv", lambda conf: SimpleNamespace(
+            prepare=lambda: None, run=lambda **kwargs: SimpleNamespace(exit_code=code, stdout="failure")))
+        with pytest.raises(RuntimeError, match="exited|Missing"):
+            utils.generate_data_folder_from_qlib()
+        assert (full / "daily_pv.h5").read_bytes() == original
+
+
+def test_generate_rejects_wrong_grid_partial_and_skips_absent(source_bundle, tmp_path):
+    generate, root, *rest = source_bundle
+    path = root / "panels/daily_industry.parquet"
+    pd.read_parquet(path).rename(index={"SH600000": "SH599999"}, level=1).sort_index().to_parquet(path)
+    with pytest.raises(ValueError, match="equity grid"):
+        generate.generate()
+    path.unlink()
+    with pytest.raises(ValueError, match="Incomplete"):
+        generate.generate()
+    for path in root.glob("*/*"):
+        path.unlink()
+    out = tmp_path / "legacy"
+    generate.generate(out)
+    assert sorted(p.name for p in out.iterdir()) == ["daily_pv_all.h5", "daily_pv_debug.h5"]
+
+
+@pytest.mark.parametrize("field,value", [("status", "pending"), ("generation", "other"),
+                                         ("schema_version", 1), ("rows", 0)])
+def test_generator_rejects_unaudited_store(source_bundle, field, value):
+    import json
+
+    generate, root, *_ = source_bundle
+    path = root / "metadata/tier1_audit.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), field: value}))
+    with pytest.raises(ValueError):
+        generate.generate()
+
+
+def test_bundle_publication_rolls_back_both_folders(source_bundle, monkeypatch):
+    generate, _, full, debug, _ = source_bundle
+
+    def run(local_path, **kwargs):
+        generate.generate(local_path)
+        return SimpleNamespace(exit_code=0)
+
+    monkeypatch.setattr(utils, "QlibCondaEnv", lambda conf: SimpleNamespace(prepare=lambda: None, run=run))
+    for folder in (full, debug):
+        folder.mkdir()
+        (folder / "README.md").write_text(folder.name)
+    rename = Path.rename
+
+    def fail_debug(path, target):
+        if path.name == "new" and target == debug:
+            raise OSError("simulated failure")
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", fail_debug)
+    with pytest.raises(OSError, match="simulated failure"):
+        utils.generate_data_folder_from_qlib()
+    for folder in (full, debug):
+        assert list(folder.iterdir()) == [folder / "README.md"]
+        assert (folder / "README.md").read_text() == folder.name
+
+
+def test_factor_resume_refreshes_description(monkeypatch):
+    from rdagent.app.qlib_rd_loop import factor
+    from rdagent.scenarios.qlib.experiment import factor_experiment
+
+    scenario = object.__new__(factor_experiment.QlibFactorScenario)
+    scenario._source_data = "old"
+    monkeypatch.setattr(factor_experiment, "get_data_folder_intro", lambda: "refreshed")
+
+    async def run(**kwargs):
+        assert scenario.get_source_data_desc() == "refreshed"
+
+    loop = SimpleNamespace(trace=SimpleNamespace(scen=scenario), run=run)
+    monkeypatch.setattr(factor.FactorRDLoop, "load", lambda *args, **kwargs: loop)
+    factor.main(path="synthetic", step_n=0)

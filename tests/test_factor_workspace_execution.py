@@ -80,3 +80,28 @@ time.sleep(60)
     time.sleep(2.25)
     assert not (factor_workspace.workspace_path / "late-output").exists()
     assert not Path(f"/proc/{child_pid}").exists()
+
+
+def test_source_bundle_key_and_relink(factor_workspace, tmp_path, monkeypatch):
+    from rdagent.components.coder.factor_coder.factor import factor_cache_key
+
+    debug = Path(FACTOR_COSTEER_SETTINGS.data_folder_debug)
+    full = tmp_path / "full"
+    full.mkdir()
+    monkeypatch.setattr(FACTOR_COSTEER_SETTINGS, "data_folder", str(full))
+    code = "from pathlib import Path\nassert Path('daily_pv.h5').exists()"
+    factor_workspace.inject_files(**{"factor.py": code})
+    pv = debug / "daily_pv.h5"
+    pv.write_bytes(b"pv")
+    (full / pv.name).write_bytes(b"full")
+    (debug / "daily_basic.h5").touch()
+    before = factor_workspace.hash_func()
+    assert before == factor_cache_key(code)
+    assert factor_workspace.hash_func("All") != before
+    factor_workspace.execute()
+    pv.unlink()
+    (debug / "daily_basic.h5").write_bytes(b"changed")
+    assert factor_workspace.hash_func() != before
+    factor_workspace.execute("All")
+    assert (factor_workspace.workspace_path / pv.name).read_bytes() == b"full"
+    assert not (factor_workspace.workspace_path / "daily_basic.h5").is_symlink()

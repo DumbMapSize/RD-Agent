@@ -1,7 +1,8 @@
-import random
 import re
 import shutil
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pandas as pd
 from jinja2 import Environment, StrictUndefined
@@ -10,44 +11,86 @@ from rdagent.components.coder.factor_coder.config import FACTOR_COSTEER_SETTINGS
 from rdagent.utils.env import QlibCondaConf, QlibCondaEnv
 
 
-def generate_data_folder_from_qlib():
-    template_path = Path(__file__).parent / "factor_data_template"
+def generate_data_folder_from_qlib(*, destinations=None):
+    from rdagent.components.coder.factor_coder.factor import bundle_lock, factor_source_dir
+    from rdagent.scenarios.qlib.experiment.factor_data_template.generate import PANELS, provider_dir, snapshot
+
+    template = Path(__file__).parent / "factor_data_template"
+    root = provider_dir()
+    destinations = destinations or [factor_source_dir(mode) for mode in ("All", "Debug")]
+    full, debug = destinations
+    if (full.resolve().is_relative_to(debug.resolve()) or debug.resolve().is_relative_to(full.resolve())
+            or any(p.is_symlink() or root.is_relative_to(p.resolve()) or p.resolve().is_relative_to(root)
+                   for p in destinations)):
+        raise ValueError("Expected separate factor source directories")
     qlib_env = QlibCondaEnv(conf=QlibCondaConf())
     qlib_env.prepare()
+    with ExitStack() as stack:
+        for dest in destinations:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        stage = Path(stack.enter_context(TemporaryDirectory(dir=full.parent)))
+        shutil.copy2(template / "generate.py", stage)
+        result = qlib_env.run(local_path=str(stage), entry="python generate.py",
+                              env={"QLIB_DATA_DIR": str(root), "QLIB_OUTPUT_DIR": str(stage)})
+        if result.exit_code != 0:
+            raise RuntimeError(f"QLib source generation exited with {result.exit_code}: {result.stdout}")
+        with snapshot(root) as docs:
+            expected = ["daily_pv", *PANELS] if docs else ["daily_pv"]
+            prepared = []
+            for mode, dest in zip(("all", "debug"), destinations):
+                temp = Path(stack.enter_context(TemporaryDirectory(dir=dest.parent)))
+                new = temp / "new"
+                new.mkdir()
+                for name in expected:
+                    path = stage / f"{name}_{mode}.h5"
+                    if not path.is_file():
+                        raise RuntimeError(f"Missing generated {path.name}")
+                    with pd.HDFStore(path, mode="r") as store:
+                        storer = store.get_storer("data")
+                        attrs = storer.attrs
+                        if getattr(attrs, "qlib_provider", str(root)) != str(root):
+                            raise RuntimeError(f"Wrong QLib provider for {path.name}")
+                        if getattr(attrs, "tier1_generation", None) != (docs[0]["generation"] if docs else None):
+                            raise RuntimeError(f"Tier 1 generation changed while building {path.name}")
+                    shutil.move(path, new / f"{name}.h5")
+                shutil.copy2(template / "README.md", new)
+                prepared.append((dest, new, temp / "old"))
 
-    execute_log = qlib_env.check_output(
-        local_path=str(template_path),
-        entry=f"python generate.py",
-    )
+            with bundle_lock(*destinations, publish=True):
+                swapped = []
+                try:
+                    for dest, new, old in prepared:
+                        if dest.exists():
+                            dest.rename(old)
+                        swapped.append((dest, new, old))
+                        new.rename(dest)
+                except BaseException:
+                    for dest, new, old in reversed(swapped):
+                        if dest.exists():
+                            dest.rename(new)
+                        if old.exists():
+                            old.rename(dest)
+                    raise
 
-    assert (Path(__file__).parent / "factor_data_template" / "daily_pv_all.h5").exists(), (
-        "daily_pv_all.h5 is not generated. It means rdagent/scenarios/qlib/experiment/factor_data_template/generate.py is not executed correctly. Please check the log: \n"
-        + execute_log
-    )
-    assert (Path(__file__).parent / "factor_data_template" / "daily_pv_debug.h5").exists(), (
-        "daily_pv_debug.h5 is not generated. It means rdagent/scenarios/qlib/experiment/factor_data_template/generate.py is not executed correctly. Please check the log: \n"
-        + execute_log
-    )
 
-    Path(FACTOR_COSTEER_SETTINGS.data_folder).mkdir(parents=True, exist_ok=True)
-    shutil.copy(
-        Path(__file__).parent / "factor_data_template" / "daily_pv_all.h5",
-        Path(FACTOR_COSTEER_SETTINGS.data_folder) / "daily_pv.h5",
-    )
-    shutil.copy(
-        Path(__file__).parent / "factor_data_template" / "README.md",
-        Path(FACTOR_COSTEER_SETTINGS.data_folder) / "README.md",
-    )
-
-    Path(FACTOR_COSTEER_SETTINGS.data_folder_debug).mkdir(parents=True, exist_ok=True)
-    shutil.copy(
-        Path(__file__).parent / "factor_data_template" / "daily_pv_debug.h5",
-        Path(FACTOR_COSTEER_SETTINGS.data_folder_debug) / "daily_pv.h5",
-    )
-    shutil.copy(
-        Path(__file__).parent / "factor_data_template" / "README.md",
-        Path(FACTOR_COSTEER_SETTINGS.data_folder_debug) / "README.md",
-    )
+def _description_frame(path):
+    # A partial fixed-HDF read can truncate MultiIndex levels independently of
+    # their codes. Read just the block schema for the daily source panels.
+    if path.name in {"daily_pv.h5", "daily_basic.h5", "daily_industry.h5"}:
+        with pd.HDFStore(path, mode="r") as store:
+            storer = store.get_storer("data")
+            if not storer.is_table and storer.attrs.axis1_variety == "multi":
+                names = [getattr(storer.group, f"axis1_level{i}")._v_attrs.name
+                         for i in range(storer.attrs.axis1_nlevels)]
+                fields = {}
+                for i in range(storer.attrs.nblocks):
+                    block = getattr(storer.group, f"block{i}_values")
+                    dtype = getattr(block._v_attrs, "value_type", None) or getattr(block, "dtype", object)
+                    for col in storer.read_index(f"block{i}_items"):
+                        fields[col] = pd.Series(dtype=dtype)
+                index = pd.MultiIndex.from_tuples([], names=names)
+                return pd.DataFrame(fields, index=index, columns=storer.read_index("axis0"))
+    return pd.read_hdf(path)
 
 
 def get_file_desc(p: Path, variable_list=[]) -> str:
@@ -79,10 +122,7 @@ def get_file_desc(p: Path, variable_list=[]) -> str:
     )
 
     if p.name.endswith(".h5"):
-        df = pd.read_hdf(p)
-        pd.set_option("display.max_columns", None)
-        pd.set_option("display.max_rows", None)
-        pd.set_option("display.max_colwidth", None)
+        df = _description_frame(p)
 
         df_info = "### Data Structure\n"
         df_info += (
@@ -109,11 +149,9 @@ def get_file_desc(p: Path, variable_list=[]) -> str:
         else:
             df_info += "#### All Columns:\n"
             grouped_items = list(grouped_columns.items())
-            random.shuffle(grouped_items)
             for prefix, cols in grouped_items:
                 header = "Other Columns" if prefix == "other" else f"{prefix} Related Columns"
                 df_info += f"\n#### {header}:\n"
-                random.shuffle(cols)
                 line = ", ".join(f"{col}: {columns[col]}" for col in cols)
                 df_info += line + "\n"
 
@@ -171,11 +209,12 @@ def get_data_folder_intro(fname_reg: str = ".*", flags=0, variable_mapping=None)
         # FIXME: (xiao) I think this is writing in a hard-coded way.
         # get data folder intro does not imply that we are generating the data folder.
         generate_data_folder_from_qlib()
-    content_l = []
-    for p in Path(FACTOR_COSTEER_SETTINGS.data_folder_debug).iterdir():
-        if re.match(fname_reg, p.name, flags) is not None:
-            if variable_mapping:
-                content_l.append(get_file_desc(p, variable_mapping.get(p.stem, [])))
-            else:
-                content_l.append(get_file_desc(p))
+    from rdagent.components.coder.factor_coder.factor import bundle_lock, factor_source_dir
+
+    debug = factor_source_dir("Debug")
+    with bundle_lock(debug):
+        content_l = [
+            get_file_desc(p, (variable_mapping or {}).get(p.stem, []))
+            for p in sorted(debug.iterdir()) if re.match(fname_reg, p.name, flags) is not None
+        ]
     return "\n----------------- file splitter -------------\n".join(content_l)

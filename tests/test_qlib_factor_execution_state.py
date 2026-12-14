@@ -208,7 +208,7 @@ def test_failed_factor_can_be_proposed_again_after_partial_acceptance(tmp_path):
             {name: {"description": name, "formulation": "x", "variables": {}} for name in ["bad", "ok", "new"]}
         ),
         hypothesis=SimpleNamespace(),
-        trace=SimpleNamespace(hist=[(exp, True)]),
+        trace=SimpleNamespace(hist=[(exp, True)], scen=None),
     )
     assert [task.factor_name for task in proposed.sub_tasks] == ["bad", "new"]
 

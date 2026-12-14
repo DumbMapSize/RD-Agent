@@ -5,6 +5,8 @@ import shlex
 import signal
 import subprocess
 import uuid
+from contextlib import ExitStack, contextmanager
+from functools import wraps
 from pathlib import Path
 from typing import Tuple, Union
 
@@ -131,6 +133,52 @@ variables: {str(self.variables)}"""
         return f"<{self.__class__.__name__}[{self.factor_name}]>"
 
 
+def factor_source_dir(data_type):
+    settings = FACTOR_COSTEER_SETTINGS
+    return Path(settings.data_folder_debug if data_type == "Debug" else settings.data_folder).expanduser().absolute()
+
+
+@contextmanager
+def bundle_lock(*folders, publish=False):
+    """Coordinate directory replacement with cache lookup, execution and discovery."""
+    if os.name != "posix":
+        yield
+        return
+    import fcntl
+
+    with ExitStack() as stack:
+        for parent in sorted({folder.parent.resolve() for folder in folders}):
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX if publish else fcntl.LOCK_SH)
+        yield
+
+
+def _locked_execution(execute):
+    @wraps(execute)
+    def locked(self, data_type="Debug"):
+        if self.target_task.version != 1:
+            return execute(self, data_type)
+        folder = factor_source_dir(data_type)
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        with bundle_lock(folder):
+            return execute(self, data_type)
+    return locked
+
+
+def source_bundle_digest(folder: Path) -> str:
+    records = []
+    if folder.is_dir():
+        for path in sorted(folder.iterdir()):
+            stat = path.stat()
+            records.append((path.name, stat.st_size, stat.st_mtime_ns, stat.st_ino))
+    return md5_hash(repr(records))
+
+
+def factor_cache_key(code: str, data_type: str = "Debug") -> str:
+    return md5_hash(data_type + source_bundle_digest(factor_source_dir(data_type)) + code)
+
+
 class FactorFBWorkspace(FBWorkspace):
     """
     This class is used to implement a factor by writing the code to a file.
@@ -154,12 +202,12 @@ class FactorFBWorkspace(FBWorkspace):
         self.raise_exception = raise_exception
 
     def hash_func(self, data_type: str = "Debug") -> str:
-        return (
-            md5_hash(data_type + self.file_dict["factor.py"])
-            if ("factor.py" in self.file_dict and not self.raise_exception)
-            else None
-        )
+        if not self.file_dict or "factor.py" not in self.file_dict or self.raise_exception:
+            return None
+        code = self.file_dict["factor.py"]
+        return factor_cache_key(code, data_type) if self.target_task.version == 1 else md5_hash(data_type + code)
 
+    @_locked_execution
     @cache_with_pickle(hash_func)
     def execute(self, data_type: str = "Debug") -> Tuple[str, pd.DataFrame]:
         """
@@ -188,15 +236,14 @@ class FactorFBWorkspace(FBWorkspace):
                 return self.FB_CODE_NOT_SET, None
         with FileLock(self.workspace_path / "execution.lock"):
             if self.target_task.version == 1:
-                source_data_path = (
-                    Path(
-                        FACTOR_COSTEER_SETTINGS.data_folder_debug,
-                    )
-                    if data_type == "Debug"  # FIXME: (yx) don't think we should use a debug tag for this.
-                    else Path(
-                        FACTOR_COSTEER_SETTINGS.data_folder,
-                    )
-                )
+                source_data_path = factor_source_dir(data_type)
+                owned = {"daily_pv.h5", "daily_basic.h5", "daily_industry.h5", "README.md"}
+                owned.update(getattr(self, "_linked_sources", ()))
+                for name in owned:
+                    link = self.workspace_path / name
+                    if link.is_symlink() and link.readlink().name == name:
+                        link.unlink()
+                self._linked_sources = [p.name for p in source_data_path.iterdir()] if source_data_path.exists() else []
             elif self.target_task.version == 2:
                 # TODO you can change the name of the data folder for a better understanding
                 source_data_path = Path(KAGGLE_IMPLEMENT_SETTING.local_data_path) / KAGGLE_IMPLEMENT_SETTING.competition
