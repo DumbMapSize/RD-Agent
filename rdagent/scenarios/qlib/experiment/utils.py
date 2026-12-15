@@ -13,7 +13,7 @@ from rdagent.utils.env import QlibCondaConf, QlibCondaEnv
 
 def generate_data_folder_from_qlib(*, destinations=None):
     from rdagent.components.coder.factor_coder.factor import bundle_lock, factor_source_dir
-    from rdagent.scenarios.qlib.experiment.factor_data_template.generate import PANELS, provider_dir, snapshot
+    from rdagent.scenarios.qlib.experiment.factor_data_template.generate import MARGIN_LAG, PANELS, provider_dir, snapshot
 
     template = Path(__file__).parent / "factor_data_template"
     root = provider_dir()
@@ -34,8 +34,10 @@ def generate_data_folder_from_qlib(*, destinations=None):
                               env={"QLIB_DATA_DIR": str(root), "QLIB_OUTPUT_DIR": str(stage)})
         if result.exit_code != 0:
             raise RuntimeError(f"QLib source generation exited with {result.exit_code}: {result.stdout}")
-        with snapshot(root) as docs:
-            expected = ["daily_pv", *PANELS] if docs else ["daily_pv"]
+        with snapshot(root) as (tier, margin):
+            expected = ["daily_pv", *PANELS] if tier else ["daily_pv"]
+            if margin:
+                expected.append("daily_margin")
             prepared = []
             for mode, dest in zip(("all", "debug"), destinations):
                 temp = Path(stack.enter_context(TemporaryDirectory(dir=dest.parent)))
@@ -50,8 +52,12 @@ def generate_data_folder_from_qlib(*, destinations=None):
                         attrs = storer.attrs
                         if getattr(attrs, "qlib_provider", str(root)) != str(root):
                             raise RuntimeError(f"Wrong QLib provider for {path.name}")
-                        if getattr(attrs, "tier1_generation", None) != (docs[0]["generation"] if docs else None):
+                        if getattr(attrs, "tier1_generation", None) != (tier[0]["generation"] if tier else None):
                             raise RuntimeError(f"Tier 1 generation changed while building {path.name}")
+                        if getattr(attrs, "margin_generation", None) != (margin["generation"] if margin else None):
+                            raise RuntimeError(f"Margin generation changed while building {path.name}")
+                        if margin and getattr(attrs, "margin_disclosure_lag", None) != MARGIN_LAG:
+                            raise RuntimeError(f"Invalid margin disclosure lag in {path.name}")
                     shutil.move(path, new / f"{name}.h5")
                 shutil.copy2(template / "README.md", new)
                 prepared.append((dest, new, temp / "old"))
@@ -76,7 +82,7 @@ def generate_data_folder_from_qlib(*, destinations=None):
 def _description_frame(path):
     # A partial fixed-HDF read can truncate MultiIndex levels independently of
     # their codes. Read just the block schema for the daily source panels.
-    if path.name in {"daily_pv.h5", "daily_basic.h5", "daily_industry.h5"}:
+    if path.name in {"daily_pv.h5", "daily_basic.h5", "daily_industry.h5", "daily_margin.h5"}:
         with pd.HDFStore(path, mode="r") as store:
             storer = store.get_storer("data")
             if not storer.is_table and storer.attrs.axis1_variety == "multi":

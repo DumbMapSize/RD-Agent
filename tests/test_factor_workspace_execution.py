@@ -105,3 +105,27 @@ def test_source_bundle_key_and_relink(factor_workspace, tmp_path, monkeypatch):
     factor_workspace.execute("All")
     assert (factor_workspace.workspace_path / pv.name).read_bytes() == b"full"
     assert not (factor_workspace.workspace_path / "daily_basic.h5").is_symlink()
+
+
+def test_margin_generation_and_workspace_switch(factor_workspace, tmp_path, monkeypatch):
+    import pandas as pd
+
+    debug = Path(FACTOR_COSTEER_SETTINGS.data_folder_debug)
+    path = debug / "daily_margin.h5"
+    with pd.HDFStore(path, mode="w") as store:
+        store.put("data", pd.DataFrame({"$rz_balance": [1.0]}))
+        store.get_storer("data").attrs.margin_generation = "m1"
+    factor_workspace.inject_files(**{"factor.py": "pass"})
+    before = factor_workspace.hash_func()
+    stamp = path.stat().st_mtime_ns
+    with pd.HDFStore(path) as store:
+        store.get_storer("data").attrs.margin_generation = "m2"
+    os.utime(path, ns=(stamp, stamp))
+    assert factor_workspace.hash_func() != before
+    factor_workspace.execute()
+    link = factor_workspace.workspace_path / path.name
+    assert link.resolve() == path
+    del factor_workspace._linked_sources
+    monkeypatch.setattr(FACTOR_COSTEER_SETTINGS, "data_folder", str(tmp_path / "pv_only"))
+    factor_workspace.execute("All")
+    assert not link.is_symlink()

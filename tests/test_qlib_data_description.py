@@ -339,3 +339,116 @@ def test_factor_resume_refreshes_description(monkeypatch):
     loop = SimpleNamespace(trace=SimpleNamespace(scen=scenario), run=run)
     monkeypatch.setattr(factor.FactorRDLoop, "load", lambda *args, **kwargs: loop)
     factor.main(path="synthetic", step_n=0)
+
+
+def add_margin(bundle):
+    import hashlib
+    import json
+
+    generate, root, _, _, pv = bundle
+    dates = pv.index.levels[0]
+    (root / "calendars").mkdir()
+    (root / "calendars/day.txt").write_text("\n".join(dates.strftime("%Y-%m-%d")))
+    index = generate.equities(pv.index)
+    raw = pd.DataFrame({c: range(len(index)) for c in generate.MARGIN}, index=index, dtype="float32")
+    path = root / "panels/daily_margin.parquet"
+    raw.to_parquet(path)
+    doc = dict(schema_version=1, generation="m", status="passed", rows=len(raw),
+               sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    for name in ("schema", "audit"):
+        (root / f"metadata/margin_{name}.json").write_text(json.dumps(doc))
+    return raw
+
+
+@pytest.mark.parametrize("tier", [True, False])
+def test_margin_calendar_shift_and_published_description(source_bundle, monkeypatch, tier):
+    generate, root, full, debug, pv = source_bundle
+    if not tier:
+        for path in root.glob("*/*"):
+            path.unlink()
+    raw = add_margin(source_bundle)
+
+    def run(local_path, **kwargs):
+        generate.generate(local_path)
+        return SimpleNamespace(exit_code=0)
+
+    monkeypatch.setattr(utils, "QlibCondaEnv", lambda conf: SimpleNamespace(prepare=lambda: None, run=run))
+    utils.generate_data_folder_from_qlib()
+    # Independent calendar reference, including the gap in one stock's history.
+    dates = pv.index.levels[0]
+    expected = raw.loc[:dates[-2]].rename(index=dict(zip(dates, dates[1:])), level=0).reindex(raw.index)
+    for folder in (full, debug):
+        keys = generate.equities(pd.read_hdf(folder / "daily_pv.h5").index)
+        actual = pd.read_hdf(folder / "daily_margin.h5")
+        pd.testing.assert_frame_equal(actual, expected.loc[keys], check_exact=True)
+        assert (folder / "daily_basic.h5").exists() == tier
+        for path in folder.glob("*.h5"):
+            with pd.HDFStore(path, mode="r") as store:
+                attrs = store.get_storer("data").attrs
+                assert attrs.tier1_generation == ("g" if tier else None)
+                assert attrs.margin_generation == "m" and attrs.margin_disclosure_lag == 1
+    assert actual.iloc[0, 0] == raw.iloc[0, 0]
+    monkeypatch.setattr(pd, "read_hdf", lambda *a, **k: pytest.fail("unexpected full read"))
+    description = utils.get_data_folder_intro()
+    assert all(f"{c}: float32" in description for c in generate.MARGIN)
+    assert all(code in description for code in ("SH000300", "SH000903", "SH000905"))
+
+
+@pytest.mark.parametrize("fault", ["missing", "checksum", "generation", "status", "rows", "schema_version"])
+def test_margin_store_validation(source_bundle, fault):
+    import json
+
+    generate, root, *_ = source_bundle
+    add_margin(source_bundle)
+    path = root / "metadata/margin_audit.json"
+    if fault == "missing":
+        path.unlink()
+    elif fault == "checksum":
+        with (root / "panels/daily_margin.parquet").open("ab") as stream:
+            stream.write(b"x")
+    else:
+        path.write_text(json.dumps({**json.loads(path.read_text()), fault: 0}))
+    with pytest.raises(ValueError, match="(?i)margin"):
+        generate.generate()
+
+
+@pytest.mark.parametrize("fault", ["columns", "duplicate", "unsorted", "grid", "rows"])
+def test_margin_invalid_data_with_matching_digest(source_bundle, fault):
+    import hashlib
+    import json
+
+    generate, root, *_ = source_bundle
+    raw = add_margin(source_bundle)
+    if fault == "columns":
+        raw = raw.iloc[:, ::-1]
+    elif fault == "duplicate":
+        raw = pd.concat([raw.iloc[:1], raw.iloc[:-1]])
+    elif fault == "unsorted":
+        raw = raw.iloc[::-1]
+    elif fault == "grid":
+        raw = raw.rename(index={"SH600000": "SH599999"}, level=1)
+    else:
+        raw = raw.iloc[1:]
+    path = root / "panels/daily_margin.parquet"
+    raw.to_parquet(path)
+    for doc in (root / "metadata").glob("margin_*.json"):
+        doc.write_text(json.dumps({**json.loads(doc.read_text()), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}))
+    with pytest.raises(ValueError, match="columns|duplicate|grid|row count"):
+        generate.generate()
+
+
+@pytest.mark.parametrize("attribute,value", [("margin_generation", "other"), ("margin_disclosure_lag", 0)])
+def test_staged_margin_mismatch_blocks_publication(source_bundle, monkeypatch, attribute, value):
+    generate, _, full, debug, _ = source_bundle
+    add_margin(source_bundle)
+
+    def run(local_path, **kwargs):
+        generate.generate(local_path)
+        with pd.HDFStore(Path(local_path) / "daily_pv_debug.h5") as store:
+            setattr(store.get_storer("data").attrs, attribute, value)
+        return SimpleNamespace(exit_code=0)
+
+    monkeypatch.setattr(utils, "QlibCondaEnv", lambda conf: SimpleNamespace(prepare=lambda: None, run=run))
+    with pytest.raises(RuntimeError, match="(?i)margin"):
+        utils.generate_data_folder_from_qlib()
+    assert not full.exists() and not debug.exists()

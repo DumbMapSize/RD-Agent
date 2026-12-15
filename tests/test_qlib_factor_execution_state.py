@@ -303,3 +303,25 @@ def test_real_factor_process_failures_reach_the_training_input_and_states(tmp_pa
     assert [bool(fb) for fb in exp.prop_dev_feedback] == [False, True, False, True]
     for index in [0, 2]:
         assert f"full-sample failure: bad{index}" in exp.prop_dev_feedback[index].execution
+
+
+def test_margin_factor_reexecution_after_generation_change(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    monkeypatch.setattr(FACTOR_COSTEER_SETTINGS, "data_folder", str(source))
+    monkeypatch.setattr(FACTOR_COSTEER_SETTINGS, "python_bin", sys.executable)
+    monkeypatch.setattr(RD_AGENT_SETTINGS, "cache_with_pickle", True)
+    monkeypatch.setattr(RD_AGENT_SETTINGS, "pickle_cache_folder_path_str", str(tmp_path / "cache"))
+    exp = make_exp(tmp_path, ["flow"])
+    values = exp.sub_workspace_list[0].frame
+    workspace = FactorFBWorkspace(target_task=exp.sub_tasks[0])
+    workspace.inject_files(**{"factor.py": """
+import pandas as pd
+pd.read_hdf('daily_margin.h5').rename(columns={'$rz_net_buy': 'flow'}).to_hdf('result.h5', key='data')
+"""})
+    exp.sub_workspace_list = [workspace]
+    for generation in (1, 2):
+        with pd.HDFStore(source / "daily_margin.h5", mode="w") as store:
+            store.put("data", (values * generation).rename(columns={"flow": "$rz_net_buy"}))
+            store.get_storer("data").attrs.margin_generation = str(generation)
+        pd.testing.assert_frame_equal(process_factor_data(exp), values * generation)

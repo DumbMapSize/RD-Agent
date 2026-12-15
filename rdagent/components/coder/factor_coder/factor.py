@@ -166,12 +166,26 @@ def _locked_execution(execute):
     return locked
 
 
+def margin_bundle_metadata(folder: Path) -> dict:
+    path = folder / "daily_margin.h5"
+    if not path.is_file():
+        return {}
+    with pd.HDFStore(path, mode="r") as store:
+        attrs = store.get_storer("data").attrs
+        lag = getattr(attrs, "margin_disclosure_lag", None)
+        return {"margin_generation": getattr(attrs, "margin_generation", None),
+                "margin_disclosure_lag": int(lag) if lag is not None else None}
+
+
 def source_bundle_digest(folder: Path) -> str:
     records = []
     if folder.is_dir():
         for path in sorted(folder.iterdir()):
             stat = path.stat()
             records.append((path.name, stat.st_size, stat.st_mtime_ns, stat.st_ino))
+        margin = margin_bundle_metadata(folder)
+        if margin:
+            records.append(margin)
     return md5_hash(repr(records))
 
 
@@ -237,7 +251,7 @@ class FactorFBWorkspace(FBWorkspace):
         with FileLock(self.workspace_path / "execution.lock"):
             if self.target_task.version == 1:
                 source_data_path = factor_source_dir(data_type)
-                owned = {"daily_pv.h5", "daily_basic.h5", "daily_industry.h5", "README.md"}
+                owned = {"daily_pv.h5", "daily_basic.h5", "daily_industry.h5", "daily_margin.h5", "README.md"}
                 owned.update(getattr(self, "_linked_sources", ()))
                 for name in owned:
                     link = self.workspace_path / name

@@ -14,6 +14,9 @@ PV = ["$open", "$close", "$high", "$low", "$volume", "$factor"]
 BASIC = ["$amount", "$turn", "$float_mv", "$pe_ttm", "$pb_mrq", "$ps_ttm", "$pcf_ncf_ttm", "$is_st", "$listed_days"]
 INDUSTRY = {"industry_code": "object", "industry_name": "object", "industry_id": "float64",
             "industry_update_date": "datetime64[ns]"}
+MARGIN = ["$rz_balance", "$rz_buy", "$rz_repay", "$rz_net_buy", "$rq_volume", "$rq_balance",
+          "$rq_sell", "$rq_repay", "$rzrq_balance"]
+MARGIN_LAG = 1
 PANELS = {"daily_basic": BASIC, "daily_industry": list(INDUSTRY)}
 
 
@@ -26,7 +29,7 @@ def snapshot(root):
     handle = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(handle, fcntl.LOCK_SH)
-        yield _metadata(root)
+        yield _metadata(root), _margin_metadata(root)
     finally:
         os.close(handle)
 
@@ -54,17 +57,54 @@ def _metadata(root):
     return schema, audit
 
 
+def _margin_metadata(root):
+    paths = [root / "metadata/margin_schema.json", root / "metadata/margin_audit.json",
+             root / "panels/daily_margin.parquet"]
+    if not any(os.path.lexists(p) for p in paths):
+        return None
+    if not all(p.is_file() for p in paths):
+        raise ValueError("Incomplete margin store")
+    schema, audit = (json.loads(path.read_text()) for path in paths[:2])
+    if any(doc.get("schema_version") != 1 for doc in (schema, audit)) or audit.get("status") != "passed":
+        raise ValueError("Invalid margin schema or audit")
+    if not schema.get("generation") or schema["generation"] != audit.get("generation"):
+        raise ValueError("Margin generation mismatch")
+    if type(schema.get("rows")) is not int or schema["rows"] != audit.get("rows"):
+        raise ValueError("Margin row count mismatch")
+    if not schema.get("sha256") or schema["sha256"] != audit.get("sha256"):
+        raise ValueError("Margin checksum mismatch")
+    return schema
+
+
+def lag_margin(frame, root, target):
+    calendar = pd.DatetimeIndex((root / "calendars/day.txt").read_text().splitlines())
+    if calendar.empty or not calendar.is_monotonic_increasing or not calendar.is_unique:
+        raise ValueError("Invalid QLib calendar")
+    frame.index = frame.index.remove_unused_levels()
+    positions = calendar.get_indexer(frame.index.levels[0])
+    if (positions < 0).any():
+        raise ValueError("Margin date outside QLib calendar")
+    # Move date levels, never carry a stock's last observation across gaps.
+    valid = positions + MARGIN_LAG < len(calendar)
+    shifted = frame.loc[valid[frame.index.codes[0]]]
+    shifted.index = shifted.index.remove_unused_levels().set_levels(
+        calendar.take(positions[valid] + MARGIN_LAG), level=0)
+    return shifted.reindex(target)
+
+
 def equities(index):
     if list(index.names) != ["datetime", "instrument"] or not index.is_unique or not index.is_monotonic_increasing:
         raise ValueError("Expected sorted unique daily_pv (datetime, instrument)")
     return index[~index.levels[1].str.startswith(("SH000", "SZ399"))[index.codes[1]]]
 
 
-def write(frame, path, generation):
+def write(frame, path, generation, margin_generation=None):
     with pd.HDFStore(path, mode="w") as store:
         store.put("data", frame, format="fixed")
         attrs = store.get_storer("data").attrs
         attrs.tier1_generation = generation
+        attrs.margin_generation = margin_generation
+        attrs.margin_disclosure_lag = MARGIN_LAG if margin_generation else None
         attrs.qlib_provider = str(provider_dir())
 
 
@@ -79,35 +119,48 @@ def generate(output_dir=None):
     debug = debug.swaplevel().sort_index()
     instruments = debug.index.get_level_values("instrument")
     debug = debug.loc[instruments.isin(instruments.unique()[:100])]
-    with snapshot(root) as docs:
-        generation = docs[0]["generation"] if docs else None
-        write(full, out / "daily_pv_all.h5", generation)
-        write(debug, out / "daily_pv_debug.h5", generation)
-        if not docs:
+    with snapshot(root) as (tier, margin):
+        generations = (tier[0]["generation"] if tier else None, margin["generation"] if margin else None)
+        write(full, out / "daily_pv_all.h5", *generations)
+        write(debug, out / "daily_pv_debug.h5", *generations)
+        panels = PANELS.copy() if tier else {}
+        if margin:
+            panels["daily_margin"] = MARGIN
+        if not panels:
             return
         full_index, debug_index = equities(full.index), equities(debug.index)
         del full, debug
-        for name, fields in PANELS.items():
+        for name, fields in panels.items():
             path = root / f"panels/{name}.parquet"
             with path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            if any(doc.get("sha256", {}).get(path.name, digest) != digest for doc in docs):
-                raise ValueError(f"Tier 1 checksum mismatch: {path}")
+            if name == "daily_margin":
+                if digest != margin["sha256"]:
+                    raise ValueError(f"Margin checksum mismatch: {path}")
+                rows = margin["rows"]
+            else:
+                if any(doc.get("sha256", {}).get(path.name, digest) != digest for doc in tier):
+                    raise ValueError(f"Tier 1 checksum mismatch: {path}")
+                rows = tier[1]["rows"]
             frame = pd.read_parquet(path)
-            if len(frame) != docs[1]["rows"]:
-                raise ValueError(f"Tier 1 row count mismatch: {path}")
+            if len(frame) != rows:
+                raise ValueError(f"{name} row count mismatch: {path}")
             if not frame.index.is_monotonic_increasing or not frame.index.is_unique:
                 raise ValueError(f"Unsorted or duplicate coordinates: {path}")
             frame = frame.loc["2008-12-29":]
             if list(frame) != fields:
+                if name == "daily_margin":
+                    raise ValueError(f"Invalid margin columns: {path}")
                 frame = frame.loc[:, fields]
             if frame.index.names != full_index.names or not frame.index.equals(full_index):
                 missing, extra = full_index.difference(frame.index), frame.index.difference(full_index)
                 raise ValueError(f"{name} equity grid mismatch: missing={len(missing)} {list(missing[:5])}, "
                                  f"extra={len(extra)} {list(extra[:5])}")
-            frame = frame.astype("float32" if name == "daily_basic" else INDUSTRY, copy=False)
-            write(frame, out / f"{name}_all.h5", generation)
-            write(frame.loc[debug_index], out / f"{name}_debug.h5", generation)
+            frame = frame.astype(INDUSTRY if name == "daily_industry" else "float32", copy=False)
+            if name == "daily_margin":
+                frame = lag_margin(frame, root, full_index)
+            write(frame, out / f"{name}_all.h5", *generations)
+            write(frame.loc[debug_index], out / f"{name}_debug.h5", *generations)
             del frame
 
 
