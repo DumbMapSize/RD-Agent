@@ -20,17 +20,23 @@ from qlib.contrib.data.loader import Alpha158DL
 from qlib.contrib.eva.alpha import calc_ic
 from qlib.contrib.evaluate import risk_analysis
 from qlib.contrib.model.gbdt import LGBModel
-from qlib.data.dataset import TSDatasetH
+from qlib.data.dataset import DatasetH, TSDatasetH
 from qlib.data.dataset.handler import DataHandlerLP
 from qlib.data.dataset.loader import StaticDataLoader
-from qlib.data.dataset.processor import RobustZScoreNorm
+from qlib.data.dataset.processor import Processor, RobustZScoreNorm
 from qlib.workflow import record_temp
 from qlib.workflow.recorder import MLflowRecorder
+from scipy.stats import rankdata
 
 from rdagent.scenarios.qlib.developer.feedback import _comparison_evidence, _experiment_evidence
-from rdagent.scenarios.qlib.experiment import lightgbm_two_stage as lgbm
+from rdagent.scenarios.qlib.experiment import feature_processors, lightgbm_two_stage as lgbm
 from rdagent.scenarios.qlib.experiment import multi_fold_eval as multi, rolling_schedule as rolling, workspace
-from rdagent.scenarios.qlib.experiment.feature_processors import Alpha158CoreDL
+from rdagent.scenarios.qlib.experiment.feature_processors import (
+    DEFAULT_LIQUIDITY_EXPRESSION,
+    Alpha158CoreDL,
+    CSRiskNeutralizeLabel,
+    Float64Features,
+)
 from rdagent.utils.env import EnvResult
 
 FOLDS = [
@@ -380,7 +386,8 @@ def test_multi_fold_evaluation(tmp_path, monkeypatch, capsys, dataset_type, seed
                 re.MULTILINE,
             )
             raw_index = dataset.handler.fetch(data_key=DataHandlerLP.DK_R).index
-            assert raw_index.get_level_values("datetime").min() == dates[0]
+            expected_start = dates[0] if dataset_type == "TSDatasetH" else pd.Timestamp(dataset.segments["train"][0])
+            assert raw_index.get_level_values("datetime").min() == expected_start
             assert raw_index.get_level_values("datetime").max() == pd.Timestamp(dataset.segments["test"][1])
             if refit:
                 spec = next(spec for spec in FOLDS if spec["name"] == fold)
@@ -731,6 +738,89 @@ def _lgbm_data(*, degenerate=False, missing_validation=False):
     return multi._fold_dataset(config, raw, fold)
 
 
+def test_tabular_fold_trims_only_rows_before_train_and_ts_keeps_lookback():
+    dates = pd.bdate_range("2026-01-05", periods=6)
+    index = pd.MultiIndex.from_product([dates, ["A", "B"]], names=["datetime", "instrument"])
+    raw = pd.DataFrame({("feature", "signal"): np.arange(len(index)), ("label", "LABEL0"): 1.0}, index=index)
+    fold = {
+        "train": [str(dates[2].date()), str(dates[3].date())],
+        "test": [str(dates[4].date())] * 2,
+    }
+    config = {"class": DatasetH, "kwargs": {"handler": {"kwargs": {"infer_processors": [Float64Features()]}}}}
+
+    tabular = multi._fold_dataset(config, raw, fold)
+    sampler = multi._fold_dataset(
+        {"class": TSDatasetH, "kwargs": config["kwargs"] | {"step_len": 3}}, raw, fold
+    )
+
+    trimmed = tabular.handler.fetch(col_set=DataHandlerLP.CS_RAW, data_key=DataHandlerLP.DK_R)
+    pd.testing.assert_frame_equal(trimmed, raw.loc[dates[2]:dates[4]])
+    np.testing.assert_array_equal(sampler.prepare("train", col_set="feature")[0], [[0.], [2.], [4.]])
+    assert raw[("feature", "signal")].dtype == np.int64
+
+    class Cumulative(Processor):
+        def __call__(self, frame):
+            frame[("feature", "signal")] = frame[("feature", "signal")].groupby(level="instrument").cumsum()
+            return frame
+
+    config["kwargs"]["handler"]["kwargs"]["infer_processors"].append(Cumulative())
+    custom = multi._fold_dataset(config, raw, fold)
+    assert custom.prepare("train", col_set="feature").iloc[0, 0] == 6.
+
+
+def test_fold_liquidity_cache_preserves_normalized_exposures_and_multiple_processors(monkeypatch):
+    rng = np.random.default_rng(42)
+    dates = pd.bdate_range("2026-01-05", periods=8)
+    index = pd.MultiIndex.from_product([dates, range(18)], names=["datetime", "instrument"])
+    risk = rng.normal(size=len(index)) + np.repeat([0, 0, 0, 0, 0, 12, 4, 4], 18)
+    labels = rng.normal(size=len(index)) + risk
+    labels[[1, 50, 84]] = np.nan
+    risk[100] = np.nan
+    raw = pd.DataFrame({("feature", "risk"): risk.astype("float32"), ("label", "LABEL0"): labels}, index=index)
+    expr = DEFAULT_LIQUIDITY_EXPRESSION
+    liquidity = pd.DataFrame({expr: rng.normal(size=len(index))}, index=index.swaplevel())
+
+    def features(instruments, fields, *, start_time, end_time):
+        inst = liquidity.index.get_level_values("instrument")
+        day = liquidity.index.get_level_values("datetime")
+        return liquidity.loc[inst.isin(instruments) & (day >= start_time) & (day <= end_time), fields]
+
+    fetch = Mock(side_effect=features)
+    monkeypatch.setattr(feature_processors, "D", SimpleNamespace(features=fetch))
+    fold = {"train": ["2026-01-07", "2026-01-09"], "valid": ["2026-01-12", "2026-01-12"],
+            "test": ["2026-01-13", "2026-01-13"]}
+    deploy = {"train": [fold["train"][0], fold["valid"][1]], "test": fold["test"]}
+    processor = CSRiskNeutralizeLabel(risk_features=["risk"], min_cross_section=4)
+    handler = {
+        "infer_processors": [Float64Features(), {"class": "RobustZScoreNorm", "kwargs": {"fields_group": "feature"}},
+                             {"class": "Fillna", "kwargs": {"fields_group": "feature"}}],
+        "learn_processors": ["DropnaLabel", processor],
+    }
+    config = {"class": "DatasetH", "kwargs": {"handler": {"kwargs": handler}}}
+    expected = [multi._fold_dataset(config, raw, spec) for spec in (fold, deploy)]
+    fetch.reset_mock()
+    cached_liquidity = feature_processors._load_risk_expressions(raw["label"].dropna().index, [expr])[expr]
+    load_liquidity = Mock(return_value=cached_liquidity)
+    for spec, native in zip((fold, deploy), expected, strict=True):
+        cached = multi._fold_dataset(config, raw, spec, load_liquidity=load_liquidity)
+        for name in spec:
+            for key in (DataHandlerLP.DK_L, DataHandlerLP.DK_I):
+                pd.testing.assert_frame_equal(cached.prepare(name, data_key=key), native.prepare(name, data_key=key),
+                                              check_exact=True)
+    assert fetch.call_count == 1
+    assert fetch.call_args.kwargs == {"start_time": dates[0], "end_time": dates[-1]}
+    residuals = [data.prepare("test", col_set="label", data_key=DataHandlerLP.DK_L) for data in expected]
+    assert not residuals[0].equals(residuals[1])
+    precomputed = processor(raw.dropna(subset=[("label", "LABEL0")]))["label"].loc[slice(*fold["test"])]
+    assert not residuals[0].equals(precomputed)
+
+    handler["learn_processors"].append(CSRiskNeutralizeLabel(risk_features=[], liquidity_expr=None, clip_std=0.5))
+    load_liquidity.reset_mock()
+    custom = multi._fold_dataset(config, raw, fold, load_liquidity=load_liquidity)
+    load_liquidity.assert_not_called()
+    assert custom.prepare("test", col_set="label", data_key=DataHandlerLP.DK_L).abs().max().iloc[0] <= 0.5
+
+
 @pytest.mark.parametrize("degenerate", [False, True])
 def test_native_lightgbm_calibration_patience_and_loss_fallback(monkeypatch, degenerate):
     dataset = _lgbm_data(degenerate=degenerate)
@@ -804,6 +894,113 @@ def test_prepared_rank_metrics_match_daily_spearman_with_missing_scores():
     assert metrics["labeled_days"] == 3
 
 
+@pytest.mark.parametrize("monitor,secondary", [
+    ("rank_ic_mean", "rank_icir"),
+    ("top_bottom_spread", "rank_icir"),
+    ("rank_ic_mean", "top_bottom_spread"),
+])
+def test_prepared_rank_metrics_preserve_ties_exact_zero_and_spread(monkeypatch, monitor, secondary):
+    days = pd.date_range("2026-01-05", periods=6)
+    index = pd.MultiIndex.from_product([days, range(6)], names=["datetime", "instrument"])
+    labels = pd.Series([
+        0, 1, 2, 3, np.nan, np.nan, 1, 2, 2, 7, 7, 7, 0, 1, 1, 2, 2, 3,
+        4, 4, 4, 4, 4, 4, -1, 0, 0, 1, 1, 2, -1, 0, 0, 1, 1, 2,
+    ], index=index)
+    scores = np.array([
+        0, 1, 1, 0, 9, 9, 4, np.nan, 3, 3, 1, 1, 0, 1, 1, 2, 2, np.inf,
+        0, 8, 8, 2, 2, 2, 3, 3, 3, 3, 3, 3, np.nan, np.nan, 2, 1, np.nan, np.nan,
+    ])
+    daily, spreads = [], []
+    for values, targets in zip(scores.reshape(-1, 6), labels.to_numpy().reshape(-1, 6), strict=True):
+        present = ~np.isnan(values) & ~np.isnan(targets)
+        values, targets = values[present], targets[present]
+        if len(values) < 3:
+            continue
+        ranks = np.column_stack((rankdata(values), rankdata(targets)))
+        if (np.ptp(ranks, axis=0) > 0).all():
+            daily.append(np.corrcoef(ranks, rowvar=False)[0, 1])
+        order = pd.Series(values).sort_values(ascending=False).index.to_numpy()
+        spreads.append(targets[order[0]] - targets[order[-1]])
+    daily = pd.Series(daily)
+    options = replace(lgbm.TwoStageConfig(), monitor=monitor, secondary_monitor=secondary, min_cross_section=3)
+    evaluator = lgbm.PreparedRankSignalMetrics(labels, index, options)
+    sort = pd.Series.sort_values
+    calls = []
+
+    def sort_values(self, *args, **kwargs):
+        calls.append(len(self))
+        return sort(self, *args, **kwargs)
+
+    monkeypatch.setattr(pd.Series, "sort_values", sort_values)
+    metrics = evaluator.compute(scores)
+    assert daily.iloc[0] == 0.0
+    assert metrics["rank_ic_mean"] == daily.mean()
+    assert metrics["rank_icir"] == daily.mean() / daily.std()
+    assert metrics["rank_ic_positive_ratio"] == (daily > 0).mean()
+    assert metrics["labeled_days"] == 3
+    assert metrics["observation_count"] == 29
+    assert metrics["avg_cross_section_count"] == 27 / 5
+    if "top_bottom_spread" in (monitor, secondary):
+        assert len(calls) == len(spreads)
+        assert metrics["top_bottom_spread"] == np.mean(spreads)
+    else:
+        assert not calls and "top_bottom_spread" not in metrics
+
+
+def test_calibration_reuses_arrays_and_keeps_seed_specific_binning_and_validation(monkeypatch):
+    rng = np.random.default_rng(17)
+    dates = pd.bdate_range("2026-01-05", periods=4)
+    index = pd.MultiIndex.from_product([dates, range(500)], names=["datetime", "instrument"])
+    x = rng.normal(size=(len(index), 3))
+    raw = pd.DataFrame(np.column_stack((x, 2 * x[:, 0] + x[:, 1] + rng.normal(size=len(index)))),
+                       index=index, columns=pd.MultiIndex.from_tuples([
+                           ("feature", "x"), ("feature", "y"), ("feature", "z"), ("label", "LABEL0"),
+                       ]))
+    fold = {"train": ["2026-01-05", "2026-01-06"], "valid": ["2026-01-07", "2026-01-07"],
+            "test": ["2026-01-08", "2026-01-08"]}
+    config = {"class": "DatasetH", "kwargs": {"handler": {"kwargs": {}}}}
+    dataset = multi._fold_dataset(config, raw, fold)
+    model_config = {"class": "LGBModel", "module_path": "qlib.contrib.model.gbdt", "kwargs": {
+        "num_threads": 1, "num_boost_round": 12, "min_data_in_leaf": 5, "deterministic": True,
+        "subsample_for_bin": 120, "objective": "huber",
+    }}
+    models = [multi._seeded_model(model_config, seed) for seed in (42, 123)]
+    original_train = lgb.train
+    references = []
+    for model in models:
+        datasets, names = zip(*model._prepare_data(dataset))
+        history = {}
+        booster = original_train(model.params, datasets[0], num_boost_round=model.num_boost_round,
+                                 valid_sets=list(datasets), valid_names=list(names),
+                                 keep_training_booster=True, callbacks=[lgb.record_evaluation(history)])
+        references.append((booster, history["valid"]["huber"]))
+    assert references[0][0].dump_model()["tree_info"] != references[1][0].dump_model()["tree_info"]
+
+    dataset.prepare = Mock(wraps=dataset.prepare)
+    options = replace(lgbm.TwoStageConfig(), rank_ic_min_rounds=100)
+    prepared = lgbm.prepare_calibration(models[0], dataset, options)
+    assert dataset.prepare.call_count == 4
+    instances = []
+
+    def train(params, train_set, *, callbacks, valid_sets, valid_names, **kwargs):
+        assert valid_names == ["valid"] and len(valid_sets) == 1
+        assert not any(train_set is previous for previous in instances) and train_set.data is prepared.arrays[0][0]
+        history = {}
+        result = original_train(params, train_set, callbacks=[*callbacks, lgb.record_evaluation(history)],
+                                valid_sets=valid_sets, valid_names=valid_names, **kwargs)
+        reference, loss = references[len(instances)]
+        assert history == {"valid": {"huber": loss}}
+        assert result.dump_model()["tree_info"] == reference.dump_model()["tree_info"]
+        np.testing.assert_array_equal(result.predict(x), reference.predict(x))
+        instances.append(train_set)
+        return result
+
+    monkeypatch.setattr(lgb, "train", train)
+    for model, (_, loss) in zip(models, references, strict=True):
+        assert lgbm.calibrate(model, dataset, options, prepared=prepared) == (int(np.argmin(loss)) + 1, True)
+    assert dataset.prepare.call_count == 4
+
+
 def test_prefix_predictions_match_native_and_reuse_trees():
     rng = np.random.default_rng(42)
     features = rng.normal(size=(64, 4))
@@ -818,6 +1015,7 @@ def test_prefix_predictions_match_native_and_reuse_trees():
     for iteration in iterations:
         scores = predictor.predict(booster, iteration, verify=iteration == 9)
         np.testing.assert_array_equal(scores, native_predict(features, num_iteration=iteration, num_threads=1))
+    np.testing.assert_array_equal(predictor.predict(booster, 9, verify=True), scores)
     leaf_calls = [call.kwargs for call in spy.call_args_list if call.kwargs.get("pred_leaf")]
     assert [(call["start_iteration"], call["num_iteration"]) for call in leaf_calls] == [(0, 2), (2, 2), (4, 2), (6, 3)]
     assert [call.kwargs["num_iteration"] for call in spy.call_args_list if not call.kwargs.get("pred_leaf")] == [2, 6, 9]

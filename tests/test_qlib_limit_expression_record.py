@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
+import pandas as pd
 import pytest
+from qlib.backtest import get_exchange
+from qlib.backtest import exchange
 from ruamel.yaml import YAML
 from qlib.workflow.cli import render_template
 
+from rdagent.scenarios.qlib.experiment import limit_expression_record
 from rdagent.scenarios.qlib.experiment.limit_expression_record import normalize_limit_threshold
 from rdagent.scenarios.qlib.experiment.model_training import build_model_run_env
 
@@ -80,3 +85,35 @@ def test_normalizer_registers_opening_operator_for_workers(monkeypatch, containe
     normalize_limit_threshold(source)
     assert Operators.OpeningLimit is OpeningLimit
     assert C.custom_ops == [{"class": "OpeningLimit", "module_path": OpeningLimit.__module__}]
+
+
+def test_daily_topk_exchange_reuses_quotes_and_keeps_run_local_state(monkeypatch):
+    dates = pd.date_range("2026-01-05", periods=2)
+    index = pd.MultiIndex.from_product([["SH600000"], dates], names=["instrument", "datetime"])
+    fetch = Mock(side_effect=lambda codes, fields, *args, **kwargs: pd.DataFrame(1.0, index=index, columns=fields))
+    monkeypatch.setattr(exchange, "D", Mock(features=fetch))
+    record = limit_expression_record.LimitExpressionPortAnaRecord(Mock(), config={
+        "strategy": {
+            "class": "TopkDropoutStrategy", "module_path": "qlib.contrib.strategy",
+            "kwargs": {"topk": 20, "n_drop": 2, "signal": "<PRED>"},
+        },
+        "backtest": {
+            "start_time": "2026-01-05", "end_time": "2026-01-06",
+            "exchange_kwargs": {"codes": ["SH600000"], "deal_price": "open", "limit_threshold": 0.095},
+        },
+    })
+    original = record.backtest_config["exchange_kwargs"]
+    with record.reuse_exchange():
+        fetch.assert_not_called()
+        first = get_exchange(**record.backtest_config["exchange_kwargs"])
+        first_order_helper = first.get_order_helper()
+        second = get_exchange(**record.backtest_config["exchange_kwargs"])
+        assert first is not second and first.quote is second.quote
+        assert second.get_order_helper() is not first_order_helper
+        assert second.get_order_helper().exchange is second
+    fetch.assert_called_once()
+    assert record.backtest_config["exchange_kwargs"] is original
+
+    record.executor_config["kwargs"]["time_per_step"] = "1min"
+    with record.reuse_exchange():
+        assert record.backtest_config["exchange_kwargs"] is original

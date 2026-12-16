@@ -2,13 +2,12 @@
 
 from copy import copy
 from dataclasses import dataclass
-from math import isfinite
+from math import isfinite, sqrt
 from statistics import mean
 
 import numpy as np
 import pandas as pd
 from qlib.data.dataset.handler import DataHandlerLP
-from scipy.stats import rankdata
 
 
 @dataclass(frozen=True)
@@ -53,6 +52,22 @@ class TwoStageConfig:
                 raise ValueError(f"multi_fold.two_stage.{name} must be finite and nonnegative")
 
 
+def _centered_ranks(values: np.ndarray) -> np.ndarray:
+    """Return average-tie ranks centered at their exact mean, (n + 1) / 2."""
+    order = np.argsort(values)
+    sorted_values = values[order]
+    breaks = sorted_values[1:] != sorted_values[:-1]
+    if breaks.all():
+        sorted_ranks = np.arange(len(values)) - (len(values) - 1) * 0.5
+    else:
+        boundaries = np.concatenate(([0], np.flatnonzero(breaks) + 1, [len(values)]))
+        midpoints = (boundaries[:-1] + boundaries[1:] - len(values)) * 0.5
+        sorted_ranks = np.repeat(midpoints, np.diff(boundaries))
+    ranks = np.empty_like(sorted_ranks)
+    ranks[order] = sorted_ranks
+    return ranks
+
+
 class PreparedRankSignalMetrics:
     """Align risk-neutralized labels and rank each day's labels once."""
 
@@ -60,6 +75,7 @@ class PreparedRankSignalMetrics:
         if not index.is_unique or not labels.index.is_unique:
             raise ValueError("Rank IC calibration requires unique prediction and label indices")
         self.config = config
+        self.compute_spread = "top_bottom_spread" in (config.monitor, config.secondary_monitor)
         self.label_count = len(labels)
         self.non_na_label_count = int(labels.notna().sum())
         aligned = labels.reindex(index)
@@ -69,28 +85,41 @@ class PreparedRankSignalMetrics:
         for _, group in pd.Series(self.positions, index=dates).groupby(level=0):
             positions = group.to_numpy()
             values = aligned.iloc[positions].to_numpy(dtype=float)
-            self.groups.append((positions, values, rankdata(values)))
+            label_ranks = _centered_ranks(values)
+            scale = 1.0 / (len(values) - 1) if len(values) > 1 else 0.0
+            self.groups.append((positions, values, label_ranks, scale, sqrt((label_ranks @ label_ranks) * scale)))
 
     def compute(self, scores: np.ndarray) -> dict:
         daily_ic, spreads, counts = [], [], []
-        for positions, labels, label_ranks in self.groups:
+        for positions, labels, label_ranks, scale, label_std in self.groups:
             values = scores[positions]
             present = ~np.isnan(values)
             count = int(present.sum())
             if count < self.config.min_cross_section:
                 continue
-            if not present.all():
+            if count != len(values):
                 values, labels = values[present], labels[present]
-                label_ranks = rankdata(labels)
+                label_ranks = _centered_ranks(labels)
+                scale = 1.0 / (count - 1)
+                label_std = sqrt((label_ranks @ label_ranks) * scale)
             counts.append(count)
-            score_ranks = rankdata(values)
-            if np.ptp(score_ranks) > 0 and np.ptp(label_ranks) > 0:
-                ranks = np.column_stack((score_ranks, label_ranks))
-                daily_ic.append(float(np.corrcoef(ranks, rowvar=False)[0, 1]))
-            bucket = min(max(1, int(count * self.config.top_quantile)), count // 2)
-            # Use the same ordering at quantile boundaries as production calibration.
-            order = pd.Series(values).sort_values(ascending=False).index.to_numpy()
-            spreads.append(float(labels[order[:bucket]].mean() - labels[order[-bucket:]].mean()))
+            if label_std:
+                score_ranks = _centered_ranks(values)
+                score_std = sqrt((score_ranks @ score_ranks) * scale)
+                if score_std:
+                    if count <= 2**17:
+                        # Half-integer ranks make these dot products exact for this size.
+                        # Keep corrcoef's covariance scaling, division order and clipping.
+                        ic = ((score_ranks @ label_ranks) * scale) / score_std / label_std
+                        daily_ic.append(float(min(max(ic, -1.0), 1.0)))
+                    else:
+                        ranks = np.column_stack((score_ranks, label_ranks))
+                        daily_ic.append(float(np.corrcoef(ranks, rowvar=False)[0, 1]))
+            if self.compute_spread:
+                bucket = min(max(1, int(count * self.config.top_quantile)), count // 2)
+                # Use the same ordering at quantile boundaries as production calibration.
+                order = pd.Series(values).sort_values(ascending=False).index.to_numpy()
+                spreads.append(float(labels[order[:bucket]].mean() - labels[order[-bucket:]].mean()))
         if not daily_ic:
             return {}
         ic = pd.Series(daily_ic, dtype=float)
@@ -101,7 +130,7 @@ class PreparedRankSignalMetrics:
             "rank_ic_mean": avg,
             "rank_icir": avg / std if std > 0 else 0.0,
             "rank_ic_positive_ratio": float((ic > 0).mean()),
-            "top_bottom_spread": float(np.mean(spreads)),
+            **({"top_bottom_spread": float(np.mean(spreads))} if self.compute_spread else {}),
             "coverage": float(observations / self.non_na_label_count),
             "nan_ratio": float(1 - observations / self.label_count),
             "labeled_days": len(ic),
@@ -228,6 +257,8 @@ class PrefixPredictor:
             for i, tree in enumerate(trees):
                 self.scores += _leaf_values(tree)[leaves[:, i]]
             self.count = count
+        if count == self.checked_count and count > 0:
+            return self.scores.copy()
         if start == 0 or verify or count - self.checked_count >= self.check_interval:
             native = booster.predict(self.features, num_iteration=iteration, **self.predict_kwargs)
             if not np.array_equal(native, self.scores):
@@ -241,15 +272,45 @@ class PrefixPredictor:
         return self.scores.copy()
 
 
-def _calibration_candidates(model, dataset, features, evaluator, config, reweighter, *, use_prefix):
-    import lightgbm as lgb
-    from lightgbm.basic import _ConfigAliases
-
+def _calibration_dataset(dataset, evaluator):
     if not evaluator.label_count:
         # There is no validation loss if DropnaLabel removed the entire validation set.
         dataset = copy(dataset)
         dataset.segments = {"train": dataset.segments["train"]}
-    datasets, names = zip(*model._prepare_data(dataset, reweighter))
+    return dataset
+
+
+def _validation_data(dataset, config):
+    feature = dataset.prepare("valid", col_set="feature", data_key=DataHandlerLP.DK_I)
+    labels = dataset.prepare("valid", col_set="label", data_key=DataHandlerLP.DK_L).iloc[:, 0]
+    return feature.to_numpy(), PreparedRankSignalMetrics(labels, feature.index, config)
+
+
+@dataclass(frozen=True)
+class PreparedCalibration:
+    features: np.ndarray
+    evaluator: PreparedRankSignalMetrics
+    arrays: tuple[tuple[np.ndarray, np.ndarray, np.ndarray | None, str], ...]
+
+
+def prepare_calibration(model, dataset, config: TwoStageConfig) -> PreparedCalibration:
+    features, evaluator = _validation_data(dataset, config)
+    # QLib has created Python Dataset wrappers only. LightGBM builds the bins
+    # later, using this seed's training parameters, including data_random_seed.
+    unconstructed = model._prepare_data(_calibration_dataset(dataset, evaluator))
+    arrays = tuple((data.data, data.label, data.weight, name) for data, name in unconstructed)
+    return PreparedCalibration(features, evaluator, arrays)
+
+
+def _calibration_candidates(model, dataset, features, evaluator, config, reweighter, *, use_prefix, arrays=None):
+    import lightgbm as lgb
+    from lightgbm.basic import _ConfigAliases
+
+    if arrays is None:
+        data = model._prepare_data(_calibration_dataset(dataset, evaluator), reweighter)
+    else:
+        data = [(lgb.Dataset(x, label=y, weight=w), name) for x, y, w, name in arrays]
+    datasets, names = zip(*data)
     params = {key: value for key, value in model.params.items() if key not in _ConfigAliases.get("early_stopping_round")}
     predict_kwargs = {"num_threads": params["num_threads"]} if params.get("num_threads") is not None else {}
     prefix = PrefixPredictor(features, predict_kwargs) if use_prefix else None
@@ -280,8 +341,8 @@ def _calibration_candidates(model, dataset, features, evaluator, config, reweigh
 
     rank_ic_callback.order = 35
     booster = lgb.train(
-        params, datasets[0], num_boost_round=model.num_boost_round, valid_sets=list(datasets),
-        valid_names=list(names), keep_training_booster=True,
+        params, datasets[0], num_boost_round=model.num_boost_round, valid_sets=list(datasets[1:]),
+        valid_names=list(names[1:]), keep_training_booster=True,
         callbacks=[lgb.log_evaluation(period=20), lgb.record_evaluation(history), rank_ic_callback],
     )
     valid_loss = np.asarray(next(iter(history.get("valid", {}).values()), []), dtype=float)
@@ -290,23 +351,27 @@ def _calibration_candidates(model, dataset, features, evaluator, config, reweigh
     return candidates, native_rounds
 
 
-def calibrate(model, dataset, config: TwoStageConfig, reweighter=None) -> tuple[int, bool]:
+def calibrate(
+    model, dataset, config: TwoStageConfig, reweighter=None, *, prepared: PreparedCalibration | None = None,
+) -> tuple[int, bool]:
     from lightgbm.basic import _choose_param_value
 
-    feature = dataset.prepare("valid", col_set="feature", data_key=DataHandlerLP.DK_I)
-    labels = dataset.prepare("valid", col_set="label", data_key=DataHandlerLP.DK_L).iloc[:, 0]
-    features = feature.to_numpy()
-    evaluator = PreparedRankSignalMetrics(labels, feature.index, config)
+    if prepared is None:
+        features, evaluator = _validation_data(dataset, config)
+        data_kwargs = {}
+    else:
+        features, evaluator = prepared.features, prepared.evaluator
+        data_kwargs = {"arrays": prepared.arrays}
     # DART can rewrite previous trees and RF averages predictions. Score them natively.
     use_prefix = _choose_param_value("boosting", model.params, "gbdt")["boosting"] == "gbdt"
     try:
         candidates, native_rounds = _calibration_candidates(
-            model, dataset, features, evaluator, config, reweighter, use_prefix=use_prefix,
+            model, dataset, features, evaluator, config, reweighter, use_prefix=use_prefix, **data_kwargs,
         )
     except _PrefixMismatch:
         # Recompute patience and selection with native scores after any late mismatch.
         candidates, native_rounds = _calibration_candidates(
-            model, dataset, features, evaluator, config, reweighter, use_prefix=False,
+            model, dataset, features, evaluator, config, reweighter, use_prefix=False, **data_kwargs,
         )
     selected = _select_rounds(candidates, config)
     if selected is not None:

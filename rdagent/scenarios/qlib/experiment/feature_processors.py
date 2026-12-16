@@ -14,6 +14,8 @@ ALPHA158_CORE_CONFIG = {
     },
 }
 
+DEFAULT_LIQUIDITY_EXPRESSION = "Log(Mean($close * $volume + 1e-6, 20) + 1e-6)"
+
 
 class Alpha158CoreDL(Alpha158DL):
     """Load the Core_PriceVol subset of Alpha158."""
@@ -65,6 +67,18 @@ def _winsorized_zscore(values: np.ndarray, mad_clip: float, z_clip: float) -> np
     return np.clip(centered / scale, -z_clip, z_clip)
 
 
+def _load_risk_expressions(index: pd.MultiIndex, expressions: list[str]) -> pd.DataFrame:
+    if expressions and len(index):
+        dates = index.get_level_values("datetime")
+        instruments = index.get_level_values("instrument").unique().tolist()
+        fetched = D.features(instruments, expressions, start_time=dates.min(), end_time=dates.max())
+        if not fetched.empty:
+            if fetched.index.names != index.names:
+                fetched = fetched.reorder_levels(index.names)
+            return fetched.reindex(index)
+    return pd.DataFrame(np.nan, index=index, columns=expressions)
+
+
 class CSRiskNeutralizeLabel(Processor):
     """Residualize and normalize learning labels within each trading date."""
 
@@ -72,7 +86,7 @@ class CSRiskNeutralizeLabel(Processor):
         self,
         fields_group: str = "label",
         risk_features: tuple[str, ...] | list[str] = ("STD60", "STD20", "BETA60"),
-        liquidity_expr: str | None = "Log(Mean($close * $volume + 1e-6, 20) + 1e-6)",
+        liquidity_expr: str | None = DEFAULT_LIQUIDITY_EXPRESSION,
         risk_clip: float = 3.0,
         ols_label_clip: float = 5.0,
         clip_std: float = 3.0,
@@ -110,18 +124,11 @@ class CSRiskNeutralizeLabel(Processor):
         expressions = list(missing_exprs.values())
         if self.liquidity_expr is not None:
             expressions.append(self.liquidity_expr)
-        fetched = pd.DataFrame(index=df.index)
-        if expressions:
-            expressions = list(dict.fromkeys(expressions))
-            dates = df.index.get_level_values("datetime")
-            instruments = df.index.get_level_values("instrument").unique().tolist()
-            fetched = D.features(instruments, expressions, start_time=dates.min(), end_time=dates.max())
-            if fetched.empty:
-                fetched = pd.DataFrame(np.nan, index=df.index, columns=expressions)
-            else:
-                if fetched.index.names != df.index.names:
-                    fetched = fetched.reorder_levels(df.index.names)
-                fetched = fetched.reindex(df.index)
+        liquidity = getattr(self, "_fold_liquidity", None)
+        if liquidity is not None and expressions == [DEFAULT_LIQUIDITY_EXPRESSION] and not missing:
+            fetched = liquidity.reindex(df.index).to_frame()
+        else:
+            fetched = _load_risk_expressions(df.index, list(dict.fromkeys(expressions)))
 
         exposures = [
             fetched[missing_exprs[name]] if name in missing_exprs else df[("feature", name)]

@@ -7,8 +7,10 @@ import json
 import os
 import random
 import sys
+from contextlib import ExitStack
 from copy import deepcopy
 from datetime import date
+from functools import cache
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
@@ -21,9 +23,11 @@ from qlib.config import C
 from qlib.contrib.eva.alpha import calc_ic
 from qlib.contrib.evaluate import risk_analysis
 from qlib.data import D
+from qlib.data.dataset import DatasetH
 from qlib.data.dataset.handler import DataHandlerLP
 from qlib.data.dataset.loader import DataLoader, QlibDataLoader, StaticDataLoader
-from qlib.log import get_module_logger
+from qlib.data.dataset.processor import DropnaLabel, Fillna, RobustZScoreNorm
+from qlib.log import TimeInspector, get_module_logger
 from qlib.model.trainer import _log_task_info
 from qlib.utils import auto_filter_kwargs, get_callable_kwargs, init_instance_by_config
 from qlib.utils.data import deepcopy_basic_type
@@ -33,6 +37,13 @@ from qlib.workflow.record_temp import PortAnaRecord, SignalRecord
 from ruamel.yaml import YAML
 
 from rdagent.scenarios.qlib.experiment import lightgbm_two_stage
+from rdagent.scenarios.qlib.experiment.feature_processors import (
+    DEFAULT_LIQUIDITY_EXPRESSION,
+    CSRiskNeutralizeLabel,
+    Float64Features,
+    _load_risk_expressions,
+)
+from rdagent.scenarios.qlib.experiment.limit_expression_record import LimitExpressionPortAnaRecord
 from rdagent.scenarios.qlib.experiment.rank_diagnostics import topk_label_diagnostic
 from rdagent.scenarios.qlib.experiment.rolling_schedule import (
     SEGMENTS,
@@ -135,26 +146,82 @@ def _ordered_panel(frame: pd.DataFrame | pd.Series) -> pd.DataFrame | pd.Series:
     return frame if frame.index.is_monotonic_increasing else frame.sort_index()
 
 
-def _fold_dataset(dataset_config: dict, raw: pd.DataFrame, fold: dict):
+def _uses_in_memory_risks(processor, columns):
+    return all(("feature", name) in columns for name in processor.risk_features)
+
+
+def _set_fold_liquidity(handler, columns, load_liquidity):
+    # Only this built-in pipeline preserves the raw labeled rows before the
+    # neutralizer. In-panel exposures still come from the processed fold.
+    learn = handler.learn_processors
+    if load_liquidity is None or handler.shared_processors or len(learn) != 2:
+        return
+    drop, risk = learn
+    if (
+        type(drop) is DropnaLabel and drop.fields_group == "label"
+        and type(risk) is CSRiskNeutralizeLabel and risk.fields_group == "label"
+        and risk.liquidity_expr == DEFAULT_LIQUIDITY_EXPRESSION and _uses_in_memory_risks(risk, columns)
+        and all(
+            type(proc) is Float64Features
+            or (type(proc) in (RobustZScoreNorm, Fillna) and proc.fields_group == "feature")
+            for proc in handler.infer_processors
+        )
+    ):
+        risk._fold_liquidity = load_liquidity()
+
+
+def _can_trim_fold_prefix(handler, columns, train_start):
+    for proc in handler.get_all_processors():
+        if type(proc) is CSRiskNeutralizeLabel:
+            if not _uses_in_memory_risks(proc, columns):
+                return False
+            if proc.liquidity_expr is not None and not hasattr(proc, "_fold_liquidity"):
+                return False
+        elif type(proc) is RobustZScoreNorm:
+            if proc.fit_start_time != train_start:
+                return False
+        elif type(proc) not in (DropnaLabel, Fillna, Float64Features):
+            # A custom processor may use pre-train history in fit or transform.
+            return False
+    return True
+
+
+def _fold_dataset(dataset_config: dict, raw: pd.DataFrame, fold: dict, *, load_liquidity=None):
     dataset_config = deepcopy(dataset_config)
     dataset_kwargs = dataset_config["kwargs"]
     handler_kwargs = dataset_kwargs["handler"]["kwargs"]
-    # Keep all available lookback rows, including those before the train segment.
-    end = pd.Timestamp(fold["test"][1])
-    stop = raw.index.get_level_values("datetime").searchsorted(end, side="right")
-    handler_kwargs["data_loader"] = _FoldDataLoader(raw.iloc[:stop])
+    dates = raw.index.get_level_values("datetime")
+    stop = dates.searchsorted(pd.Timestamp(fold["test"][1]), side="right")
+    loader = handler_kwargs["data_loader"] = _FoldDataLoader(raw)
     handler_kwargs["end_time"] = fold["test"][1]
     for group in ("shared_processors", "infer_processors", "learn_processors"):
         processors = handler_kwargs.get(group, [])
         for i, processor in enumerate(processors):
-            name = processor if isinstance(processor, str) else processor["class"]
-            if name.rsplit(".", 1)[-1] == "RobustZScoreNorm":
+            if isinstance(processor, RobustZScoreNorm):
+                processor.fit_start_time, processor.fit_end_time = fold["train"]
+                continue
+            if not isinstance(processor, (str, dict)):
+                continue
+            name = processor if isinstance(processor, str) else processor.get("class")
+            if isinstance(name, str) and name.rsplit(".", 1)[-1] == "RobustZScoreNorm":
                 if isinstance(processor, str):
                     processor = processors[i] = {"class": processor}
                 processor.setdefault("kwargs", {}).update(
                     fit_start_time=fold["train"][0], fit_end_time=fold["train"][1]
                 )
-    dataset_kwargs["handler"] = DataHandlerLP(**handler_kwargs)
+    init_data = handler_kwargs.pop("init_data", True)
+    handler = DataHandlerLP(**handler_kwargs, init_data=False)
+    dataset_type, _ = get_callable_kwargs(dataset_config, default_module="qlib.data.dataset")
+    start = 0
+    if dataset_type is DatasetH and not (dataset_kwargs.get("fetch_kwargs") or dataset_kwargs.get("handler_kwargs")):
+        _set_fold_liquidity(handler, raw.columns, load_liquidity)
+        if _can_trim_fold_prefix(handler, raw.columns, fold["train"][0]):
+            start = dates.searchsorted(pd.Timestamp(fold["train"][0]))
+    loader.raw = raw.iloc[start:stop]
+    if init_data:
+        with TimeInspector.logt("Init data"):
+            handler.setup_data()
+    dataset_kwargs["handler"] = handler
     dataset_kwargs["segments"] = {segment: fold[segment] for segment in SEGMENTS if segment in fold}
     return init_instance_by_config(dataset_config, default_module="qlib.data.dataset")
 
@@ -383,14 +450,27 @@ def evaluate(config_path: str):
     factor_names = _dynamic_factor_names(loader, raw)
     del loader
 
-    with R.start(experiment_name=config.get("experiment_name", "workflow")):
+    @cache
+    def load_liquidity():
+        # Start the expression at the same first labeled row as the original
+        # full-prefix processor, then align it to each fold after DropnaLabel.
+        labeled = raw["label"].dropna().index
+        return _load_risk_expressions(labeled, [DEFAULT_LIQUIDITY_EXPRESSION])[DEFAULT_LIQUIDITY_EXPRESSION]
+
+    liquidity_loader = load_liquidity if (
+        C.provider == "LocalProvider" and C.dataset_provider == "LocalDatasetProvider"
+        and C.expression_provider == "LocalExpressionProvider" and not C.get("custom_ops")
+    ) else None
+    reweighter = task.get("reweighter")
+    with R.start(experiment_name=config.get("experiment_name", "workflow")), ExitStack() as portfolios:
         _log_task_info(task)
         recorder = R.get_recorder()
         fold_scores, fold_labels, fold_residuals = [], [], []
         rounds, fallback_count, importances = [], 0, []
         for fold in folds:
-            dataset = _fold_dataset(dataset_config, raw, fold)
+            dataset = _fold_dataset(dataset_config, raw, fold, load_liquidity=liquidity_loader)
             deployment = None
+            calibration = None
             training_columns = None
             seed_scores = []
             for seed in seeds:
@@ -400,12 +480,24 @@ def evaluate(config_path: str):
                 is_lgbm = type(model).__name__ == "LGBModel"
                 prediction_dataset = dataset
                 if two_stage.enabled and is_lgbm:
-                    budget, used_fallback = lightgbm_two_stage.calibrate(model, dataset, two_stage, task.get("reweighter"))
+                    from qlib.contrib.model.gbdt import LGBModel
+
+                    if (
+                        type(model) is LGBModel and type(dataset) is DatasetH and not dataset.fetch_kwargs
+                        and reweighter is None and len(seeds) > 1
+                    ):
+                        if calibration is None:
+                            calibration = lightgbm_two_stage.prepare_calibration(model, dataset, two_stage)
+                        budget, used_fallback = lightgbm_two_stage.calibrate(
+                            model, dataset, two_stage, prepared=calibration
+                        )
+                    else:
+                        budget, used_fallback = lightgbm_two_stage.calibrate(model, dataset, two_stage, reweighter)
                     rounds.append(budget)
                     fallback_count += used_fallback
                     if deployment is None:
                         deploy_fold = {"train": [fold["train"][0], fold["valid"][1]], "test": fold["test"]}
-                        deployment = _fold_dataset(dataset_config, raw, deploy_fold)
+                        deployment = _fold_dataset(dataset_config, raw, deploy_fold, load_liquidity=liquidity_loader)
                     model = _seeded_model(lightgbm_two_stage.final_refit_config(task["model"], budget), seed)
                     fit_kwargs = {"reweighter": task["reweighter"]} if "reweighter" in task else {}
                     model.fit(deployment, num_boost_round=budget, early_stopping_rounds=0, **fit_kwargs)
@@ -416,7 +508,10 @@ def evaluate(config_path: str):
                     model.fit(dataset)
                 if is_lgbm and (two_stage.enabled or factor_names):
                     if training_columns is None:
-                        training_columns = prediction_dataset.prepare("train", col_set="feature").columns
+                        if type(prediction_dataset) is DatasetH and not prediction_dataset.fetch_kwargs:
+                            training_columns = pd.Index(prediction_dataset.handler.get_cols(col_set="feature"))
+                        else:
+                            training_columns = prediction_dataset.prepare("train", col_set="feature").columns
                     importances.append(lightgbm_two_stage.feature_importance(model, training_columns))
                 # QLib models use the test segment by default. GeneralPTNN has no segment keyword.
                 prediction = _ordered_panel(_single_column(model.predict(prediction_dataset), "score"))
@@ -434,7 +529,7 @@ def evaluate(config_path: str):
             fold_scores.append(scores)
             fold_labels.append(labels.reindex(scores.index))
             fold_residuals.append(_single_column(residuals, "label").reindex(scores.index))
-            del dataset, deployment, prediction_dataset, model
+            del dataset, deployment, prediction_dataset, model, calibration
             gc.collect()
             torch = sys.modules.get("torch")
             if torch is not None and torch.cuda.is_available():
@@ -454,9 +549,16 @@ def evaluate(config_path: str):
             record_type, kwargs = get_callable_kwargs(deepcopy(record), default_module="qlib.workflow.record_temp")
             if record_type is not SignalRecord:
                 instance = record_type(recorder=recorder, **kwargs)
-                instance.generate()
                 if isinstance(instance, PortAnaRecord):
+                    portfolios.close()
                     portfolio_record = instance
+                    if (
+                        eval_topks is not None and type(instance) is LimitExpressionPortAnaRecord
+                        and isinstance(instance.strategy_config, dict)
+                        and any(k != instance.strategy_config.get("kwargs", {}).get("topk") for k in eval_topks)
+                    ):
+                        portfolios.enter_context(instance.reuse_exchange())
+                instance.generate()
 
         report = recorder.load_object(_PORTFOLIO_REPORT)
         summary = _summary(folds, seeds, scores, labels, residuals, report)
