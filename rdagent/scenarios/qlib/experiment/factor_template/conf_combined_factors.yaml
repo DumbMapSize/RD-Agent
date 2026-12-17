@@ -121,7 +121,7 @@ task:
             lambda_l1: 10.0
             lambda_l2: 50.0
             deterministic: true
-            num_threads: 16
+            num_threads: 8
     dataset:
         class: DatasetH
         module_path: qlib.data.dataset
