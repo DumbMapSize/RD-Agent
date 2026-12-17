@@ -122,22 +122,13 @@ class FactorLookaheadEvaluator(FactorEvaluator):
             dataframe_summary=self._summarize_dataframe(gen_df),
         )
 
-        try:
-            response = APIBackend().build_messages_and_create_chat_completion(
-                user_prompt=user_prompt,
-                system_prompt=system_prompt,
-                json_mode=True,
-                json_target_type=Dict[str, str | list[str]],
-            )
-            return self._parse_response(response)
-        except Exception as e:
-            return FactorLookaheadAuditResult(
-                decision="uncertain",
-                confidence="low",
-                evidence=f"Failed to parse lookahead audit response: {e}",
-                risky_code_patterns=[],
-                suggested_fix="Review factor code to ensure it uses only current and historical data.",
-            )
+        response = APIBackend().build_messages_and_create_chat_completion(
+            user_prompt=user_prompt,
+            system_prompt=system_prompt,
+            json_mode=True,
+            json_target_type=Dict[str, str | list[str]],
+        )
+        return self._parse_response(response)
 
     @staticmethod
     def _parse_response(response: str) -> FactorLookaheadAuditResult:
