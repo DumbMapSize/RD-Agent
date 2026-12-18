@@ -183,6 +183,7 @@ model_hypothesis_specification: |-
 
 factor_hypothesis_specification: |-
   Scope each round to candidate implementation and standard backtest evaluation; leave additional ablations and mechanism analysis for follow-up, and avoid repeated full-sample computation for correctness checks.
+  State the economic mechanism, factor specification, and directional expectation only; leave promotion criteria and numeric SOTA thresholds to the evaluation stage.
   1. **1-5 Factors per Generation:**
     - Ensure each generation produces 1-5 factors.
     - Balance simplicity and complexity to build a robust factor library.
@@ -313,7 +314,7 @@ factor_feedback_generation:
     {
       "Observations": "Your overall observations here",
       "Feedback for Hypothesis": "Observations related to the hypothesis",
-      "New Hypothesis": "Your new hypothesis here",
+      "New Hypothesis": "Your new hypothesis here (mechanism and direction only, no numeric promotion thresholds)",
       "Reasoning": "Reasoning for the new hypothesis",
       "Replace Best Result": "yes or no"
     }
