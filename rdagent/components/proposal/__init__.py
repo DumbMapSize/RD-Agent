@@ -1,3 +1,4 @@
+import time
 from abc import abstractmethod
 from typing import Tuple
 
@@ -12,7 +13,6 @@ from rdagent.core.proposal import (
 )
 from rdagent.oai.llm_utils import APIBackend
 from rdagent.utils.agent.tpl import T
-from rdagent.utils.workflow import wait_retry
 
 
 def _target_to_external_knowledge_key(targets: str) -> str | None:
@@ -146,13 +146,15 @@ class FactorAndModelHypothesisGen(LLMHypothesisGen):
 
 
 class LLMHypothesis2Experiment(Hypothesis2Experiment[Experiment]):
+    convert_response_retry_n: int = 5
+    convert_response_retry_sleep: float = 1.0
+
     @abstractmethod
     def prepare_context(self, hypothesis: Hypothesis, trace: Trace) -> Tuple[dict, bool]: ...
 
     @abstractmethod
     def convert_response(self, response: str, hypothesis: Hypothesis, trace: Trace) -> Experiment: ...
 
-    @wait_retry(retry_n=5)
     def convert(self, hypothesis: Hypothesis, trace: Trace) -> Experiment:
         context, json_flag = self.prepare_context(hypothesis, trace)
         system_prompt = T(".prompts:hypothesis2experiment.system_prompt").r(
@@ -174,11 +176,20 @@ class LLMHypothesis2Experiment(Hypothesis2Experiment[Experiment]):
             RAG=context["RAG"],
         )
 
-        resp = APIBackend().build_messages_and_create_chat_completion(
-            user_prompt, system_prompt, json_mode=json_flag, json_target_type=dict[str, dict[str, str | dict]]
-        )
-
-        return self.convert_response(resp, hypothesis, trace)
+        # Retry only business-schema parsing failures in convert_response;
+        # APIBackend already handles transport and JSON-syntax retries internally.
+        for attempt in range(self.convert_response_retry_n + 1):
+            resp = APIBackend().build_messages_and_create_chat_completion(
+                user_prompt, system_prompt, json_mode=json_flag, json_target_type=dict[str, dict[str, str | dict]]
+            )
+            try:
+                return self.convert_response(resp, hypothesis, trace)
+            except Exception as e:
+                print(f"Error: {e}")
+                if attempt == self.convert_response_retry_n:
+                    raise
+                time.sleep(self.convert_response_retry_sleep)
+        raise RuntimeError("convert_response retry loop exited unexpectedly")
 
 
 class FactorHypothesis2Experiment(LLMHypothesis2Experiment):
