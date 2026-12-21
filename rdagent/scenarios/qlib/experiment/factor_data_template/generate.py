@@ -17,6 +17,8 @@ INDUSTRY = {"industry_code": "object", "industry_name": "object", "industry_id":
 MARGIN = ["$rz_balance", "$rz_buy", "$rz_repay", "$rz_net_buy", "$rq_volume", "$rq_balance",
           "$rq_sell", "$rq_repay", "$rzrq_balance"]
 MARGIN_LAG = 1
+DEBUG_START = "2015-01-01"
+DEBUG_END = "2021-12-31"
 PANELS = {"daily_basic": BASIC, "daily_industry": list(INDUSTRY)}
 
 
@@ -98,6 +100,14 @@ def equities(index):
     return index[~index.levels[1].str.startswith(("SH000", "SZ399"))[index.codes[1]]]
 
 
+def select_debug_index(index):
+    """Select the full-cross-section pre-OOS debug window from a sorted PV MultiIndex."""
+    if list(index.names) != ["datetime", "instrument"] or not index.is_unique or not index.is_monotonic_increasing:
+        raise ValueError("Expected sorted unique daily_pv (datetime, instrument)")
+    start, stop = index.slice_locs(pd.Timestamp(DEBUG_START), pd.Timestamp(DEBUG_END))
+    return index[start:stop].remove_unused_levels()
+
+
 def write(frame, path, generation, margin_generation=None):
     with pd.HDFStore(path, mode="w") as store:
         store.put("data", frame, format="fixed")
@@ -115,10 +125,9 @@ def generate(output_dir=None):
     qlib.init(provider_uri=str(root))
     instruments = D.instruments()
     full = D.features(instruments, PV, freq="day").swaplevel().sort_index().loc["2008-12-29":].sort_index()
-    debug = D.features(instruments, PV, start_time="2012-01-01", end_time="2019-12-31", freq="day")
-    debug = debug.swaplevel().sort_index()
-    instruments = debug.index.get_level_values("instrument")
-    debug = debug.loc[instruments.isin(instruments.unique()[:100])]
+    start, stop = full.index.slice_locs(pd.Timestamp(DEBUG_START), pd.Timestamp(DEBUG_END))
+    debug = full.iloc[start:stop].copy()
+    debug.index = debug.index.remove_unused_levels()
     with snapshot(root) as (tier, margin):
         generations = (tier[0]["generation"] if tier else None, margin["generation"] if margin else None)
         write(full, out / "daily_pv_all.h5", *generations)

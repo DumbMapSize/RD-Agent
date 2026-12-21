@@ -212,7 +212,7 @@ def source_bundle(tmp_path, monkeypatch):
     monkeypatch.setenv("QLIB_DATA_DIR", str(root))
     monkeypatch.setenv("QLIB_OUTPUT_DIR", str(tmp_path / "out"))
     codes = ["SH000300", "SH000903", "SH000905", *[f"SH{600000+i}" for i in range(110)]]
-    index = pd.MultiIndex.from_product([pd.to_datetime(["2011-12-30", "2013-04-01", "2013-04-02", "2020-01-01"]),
+    index = pd.MultiIndex.from_product([pd.to_datetime(["2014-12-31", "2015-01-05", "2015-01-06", "2022-01-04"]),
                                         codes], names=["datetime", "instrument"]).delete(230)
     pv = pd.DataFrame(1, index=index, columns=generate.PV, dtype="float32")
     basic = pd.DataFrame(2, index=generate.equities(index), columns=generate.BASIC)
@@ -245,11 +245,11 @@ def test_generate_publish_and_stable_description(source_bundle, monkeypatch):
     full.mkdir()
     (full / "obsolete.tmp").touch()
     utils.generate_data_folder_from_qlib()
-    for folder, source in ((full, pv), (debug, pv.loc["2012-01-01":"2019-12-31"])):
+    for folder, source in ((full, pv), (debug, pv.loc[generate.DEBUG_START:generate.DEBUG_END])):
         assert {p.name for p in folder.iterdir()} == {"daily_pv.h5", "daily_basic.h5", "daily_industry.h5", "README.md"}
         if folder == debug:
-            symbols = source.index.get_level_values("instrument")
-            source = source[symbols.isin(symbols.unique()[:100])]
+            # Debug preserves the full cross-section (>100 instruments) without truncation.
+            assert source.index.get_level_values("instrument").nunique() == 113
         pd.testing.assert_frame_equal(pd.read_hdf(folder / "daily_pv.h5", "data"), source)
         for panel in generate.PANELS:
             path = folder / f"{panel}.h5"
