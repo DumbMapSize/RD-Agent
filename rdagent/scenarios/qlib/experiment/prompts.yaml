@@ -96,13 +96,10 @@ qlib_factor_output_format: |-
               SZ000776      0.002459
 
 qlib_factor_simulator: |-
-  The factors will be sent into Qlib to train a model to predict the 2-trading-session forward return (`Ref($close, -2) / Ref($open, -1) - 1`, from day t+1 open to day t+2 close; cross-sectionally risk-neutralized during training via CSRiskNeutralizeLabel) based on factor values available at day t close.
-  Qlib is an AI-oriented quantitative investment platform that aims to realize the potential, empower research, and create value using AI technologies in quantitative investment, from exploring ideas to implementing productions. Qlib supports diverse machine learning modeling paradigms. including supervised learning, market dynamics modeling, and RL.
-  User will use Qlib to automatically do the following things:
-  1. generate a new factor table based on the factor values.
-  2. train a model like LightGBM, CatBoost, LSTM or simple PyTorch model to predict the 2-trading-session forward return (`Ref($close, -2) / Ref($open, -1) - 1`, risk-neutralized during training) based on the factor values.
-  3. build a portfolio using TopkDropoutStrategy (`topk=20`, `n_drop=2`, traded at next-session open with 15 bps round-trip A-share opening auction costs: `open_cost=0.0005`, `close_cost=0.0010`).
-  4. evaluate the portfolio's performance including the return, sharpe ratio, max drawdown, and so on.
+  The factors will be evaluated in Qlib on rolling out-of-sample folds to predict the 2-trading-session forward return (`Ref($close, -2) / Ref($open, -1) - 1`, day t+1 open to day t+2 close; cross-sectionally risk-neutralized during training via `CSRiskNeutralizeLabel`) from features available at day t close.
+  1. Combine the candidate factors with the promoted SOTA factors and the 59-feature `Alpha158 Core` base (9 KBAR features plus 10 rolling price, trend, and volatility families — ROC, MA, STD, BETA, RSQR, RESI, MAX, MIN, QTLU, QTLD — over `[5, 10, 20, 30, 60]` sessions; excludes volume-derived, cross-sectional/market-relative, and non-OHLCV features).
+  2. Train the downstream model (`LightGBM` by default, or the active promoted SOTA model if one exists) across rolling folds.
+  3. Backtest net performance with `TopkDropoutStrategy` at both `topk=20` and `topk=30` (`n_drop=2`, traded at next-session open with `open_cost=0.0005`, `close_cost=0.0010`).
 
 qlib_factor_rich_style_description : |-
   ### R&D Agent-Qlib: Automated Quantitative Trading & Iterative Factors Evolution Demo

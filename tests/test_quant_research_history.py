@@ -120,35 +120,55 @@ def test_history_templates_render_available_backtest_metrics_in_order(template_n
         assert "Backtest Result:" not in rendered
 
 
-def test_factor_history_keeps_reason_and_formula_without_repeated_hypothesis():
-    task = FactorTask(
-        factor_name="factor-marker",
-        factor_description="description-marker",
-        factor_formulation="formula-marker",
+def test_factor_history_keeps_details_for_promoted_and_compacts_rejected():
+    accepted_task = FactorTask(
+        factor_name="accepted-factor",
+        factor_description="accepted-description",
+        factor_formulation="accepted-formula",
         variables={"price-marker": "long-variable-explanation-marker"},
     )
-    experiment = SimpleNamespace(
-        hypothesis=DummyHypothesis("factor", "factor-hypothesis-marker", "factor-reason-marker"),
-        sub_tasks=[task],
+    rejected_task = FactorTask(
+        factor_name="rejected-factor",
+        factor_description="rejected-description",
+        factor_formulation="rejected-formula",
+        variables={"vol-marker": "rejected-variable-explanation"},
+    )
+    accepted_exp = SimpleNamespace(
+        hypothesis=DummyHypothesis("factor", "accepted-hypothesis", "accepted-reason"),
+        sub_tasks=[accepted_task],
+        result=None,
+    )
+    rejected_exp = SimpleNamespace(
+        hypothesis=DummyHypothesis("factor", "rejected-hypothesis", "rejected-reason"),
+        sub_tasks=[rejected_task],
         result=None,
     )
     trace = Trace(DummyQuantScenario())
-    trace.hist = [(experiment, make_feedback())]
+    trace.hist = [(accepted_exp, make_feedback(True)), (rejected_exp, make_feedback(False))]
 
     rendered = T("scenarios.qlib.prompts:quant_hypothesis_and_feedback").r(trace=trace)
 
     for marker in (
-        "factor-reason-marker",
-        "factor-marker",
-        "description-marker",
-        "formula-marker",
+        "accepted-reason",
+        "accepted-factor",
+        "accepted-description",
+        "accepted-formula",
         "price-marker",
+        "rejected-reason",
+        "rejected-factor",
         "observation-marker",
         "evaluation-marker",
     ):
         assert marker in rendered
-    assert "factor-hypothesis-marker" not in rendered
-    assert "long-variable-explanation-marker" not in rendered
+    for omitted in (
+        "accepted-hypothesis",
+        "rejected-hypothesis",
+        "long-variable-explanation-marker",
+        "rejected-description",
+        "rejected-formula",
+        "vol-marker",
+    ):
+        assert omitted not in rendered
 
 
 def test_model_history_uses_actual_task_and_reason_instead_of_repeated_hypothesis():
@@ -580,14 +600,181 @@ def test_history_keeps_all_tasks_and_partial_failure_feedback():
         ],
         result=None,
     )
-    feedback = make_feedback()
+    feedback = make_feedback(True)
     feedback.observations = "successful-factor evaluated; failed-factor timed out"
     trace = Trace(DummyQuantScenario())
     trace.hist = [(experiment, feedback)]
 
     rendered = T("scenarios.qlib.prompts:quant_hypothesis_and_feedback").r(trace=trace)
 
-    for value in ("first-formula", "second-formula", "reason-marker", feedback.observations):
+    for value in ("successful-factor", "failed-factor", "first-formula", "second-formula", "reason-marker", feedback.observations):
         assert value in rendered
     assert experiment.sub_tasks[0].factor_implementation is True
     assert experiment.sub_tasks[1].factor_implementation is False
+
+
+def test_factor_sota_anchor_summarizes_promoted_library_and_latest_sota(monkeypatch):
+    monkeypatch.setattr(QUANT_PROP_SETTING, "action_selection", "factor")
+    scenario = DummyQuantScenario()
+
+    def make_factor_exp(tasks, marker, result=None):
+        return SimpleNamespace(
+            hypothesis=DummyHypothesis("factor", f"{marker}-hypothesis", f"{marker}-reason"),
+            sub_tasks=tasks,
+            result=result,
+            stdout=f"{marker}-training-log",
+        )
+
+    # No accepted factor yet -> no SOTA anchor.
+    trace = QuantTrace(scenario)
+    rejected = make_factor_exp([FactorTask("RejectedFactor", "d", "f", factor_implementation=True)], "rej")
+    trace.hist = [(rejected, make_feedback(False))]
+    context, _ = QlibQuantHypothesisGen(scenario).prepare_context(trace)
+    assert context["SOTA_hypothesis_and_feedback"] is None
+
+    # Multiple accepted factor trials (including a partial-failure round) followed by a rejected latest trial.
+    sota1 = make_factor_exp(
+        [
+            FactorTask("FactorA", "desc-a", "formula-a", factor_implementation=True),
+            FactorTask("FailedInAccepted", "desc-fail", "formula-fail", factor_implementation=False),
+        ],
+        "sota1",
+    )
+    sota1_fb = make_feedback(True)
+    sota1_fb.observations = "sota1-obs"
+    sota1_fb.hypothesis_evaluation = "sota1-eval"
+
+    sota2_res = pd.Series(
+        {
+            "Rank IC": 0.0507,
+            "1day.excess_return_with_cost.information_ratio": 1.46,
+            "1day.excess_return_without_cost.information_ratio": 1.75,
+        }
+    )
+    sota2 = make_factor_exp(
+        [FactorTask("FactorB", "desc-b", "formula-b", factor_implementation=True)],
+        "sota2",
+        result=sota2_res,
+    )
+    sota2_fb = make_feedback(True)
+    sota2_fb.observations = "sota2-obs"
+    sota2_fb.hypothesis_evaluation = "sota2-eval"
+
+    latest_rej = make_factor_exp(
+        [FactorTask("LatestRejected", "desc-rej", "formula-rej", factor_implementation=True)],
+        "latest",
+    )
+    trace.hist = [(sota1, sota1_fb), (sota2, sota2_fb), (latest_rej, make_feedback(False))]
+
+    context, _ = QlibQuantHypothesisGen(scenario).prepare_context(trace)
+    sota_summary = context["SOTA_hypothesis_and_feedback"]
+    assert "Promoted SOTA Factors (2): FactorA, FactorB" in sota_summary
+    assert "FailedInAccepted" not in sota_summary
+    assert "LatestRejected" not in sota_summary
+    assert "sota2-obs" in sota_summary
+    assert "sota2-eval" in sota_summary
+    assert "1.46" in sota_summary
+    assert "without_cost" not in sota_summary
+    assert "sota2-training-log" not in sota_summary
+    assert "sota2-hypothesis" not in sota_summary
+    assert "formula-b" not in sota_summary
+
+    # When the latest factor trial is itself the current SOTA, avoid repeating its observation/evaluation.
+    trace.hist = [(sota1, sota1_fb), (sota2, sota2_fb)]
+    context, _ = QlibQuantHypothesisGen(scenario).prepare_context(trace)
+    sota_summary = context["SOTA_hypothesis_and_feedback"]
+    assert "Promoted SOTA Factors (2): FactorA, FactorB" in sota_summary
+    assert "The latest trial above is also the current SOTA." in sota_summary
+    assert "sota2-obs" not in sota_summary
+    assert "sota2-eval" not in sota_summary
+
+
+def test_factor_experiment_generation_uses_compact_name_history():
+    scenario = DummyQuantScenario()
+    sota_exp = SimpleNamespace(
+        hypothesis=DummyHypothesis("factor", "sota-hyp", "sota-reason"),
+        sub_tasks=[FactorTask("SotaFactor", "huge-sota-desc", "huge-sota-formula", factor_implementation=True)],
+        result=None,
+        stdout="sota-log",
+    )
+    rej_exp = SimpleNamespace(
+        hypothesis=DummyHypothesis("factor", "rej-hyp", "rej-reason"),
+        sub_tasks=[FactorTask("RejectedFactor", "huge-rej-desc", "huge-rej-formula", factor_implementation=True)],
+        result=None,
+        stdout="rej-log",
+    )
+    trace = Trace(scenario)
+    trace.hist = [(sota_exp, make_feedback(True)), (rej_exp, make_feedback(False))]
+
+    context, _ = QlibFactorHypothesis2Experiment().prepare_context(
+        DummyHypothesis("factor", "target-hyp", "target-reason"), trace
+    )
+    hist = context["hypothesis_and_feedback"]
+
+    assert "Promoted SOTA Factors (do not reuse these names): SotaFactor" in hist
+    assert_trial_order(hist, "SotaFactor", "RejectedFactor")
+    for omitted in ("huge-sota-desc", "huge-sota-formula", "huge-rej-desc", "huge-rej-formula", "observation-marker"):
+        assert omitted not in hist
+
+
+def test_factor_latest_trial_omits_training_log_while_model_keeps_it(monkeypatch):
+    scenario = DummyQuantScenario()
+    factor_exp = SimpleNamespace(
+        hypothesis=DummyHypothesis("factor", "factor-hyp", "factor-reason"),
+        sub_tasks=[FactorTask("FactorA", "desc", "formula", factor_implementation=True)],
+        result=None,
+        stdout="Multi-fold run: fold=F01_202203; seed=42",
+    )
+    model_exp = SimpleNamespace(
+        hypothesis=DummyHypothesis("model", "model-hyp", "model-reason"),
+        sub_tasks=[
+            ModelTask(
+                name="ModelA",
+                description="desc",
+                architecture="arch",
+                hyperparameters={},
+                training_hyperparameters={},
+                model_type="Tabular",
+            )
+        ],
+        result=None,
+        stdout="Epoch0: train_loss=0.1; valid_loss=0.2; lr=0.001",
+    )
+    trace = QuantTrace(scenario)
+    trace.hist = [(factor_exp, make_feedback(False)), (model_exp, make_feedback(False))]
+
+    monkeypatch.setattr(QUANT_PROP_SETTING, "action_selection", "factor")
+    factor_ctx, _ = QlibQuantHypothesisGen(scenario).prepare_context(trace)
+    assert "Training Log:" not in factor_ctx["last_hypothesis_and_feedback"]
+    assert "Multi-fold run:" not in factor_ctx["last_hypothesis_and_feedback"]
+
+    monkeypatch.setattr(QUANT_PROP_SETTING, "action_selection", "model")
+    model_ctx, _ = QlibQuantHypothesisGen(scenario).prepare_context(trace)
+    assert "Training Log:" in model_ctx["last_hypothesis_and_feedback"]
+    assert "Epoch0: train_loss=0.1" in model_ctx["last_hypothesis_and_feedback"]
+
+
+def test_quant_scenario_limits_factor_coding_interface_to_feature_tag(monkeypatch):
+    scen = QlibQuantScenario.__new__(QlibQuantScenario)
+    monkeypatch.setattr(scen, "background", lambda tag=None: f"BG({tag})")
+    monkeypatch.setattr(scen, "get_source_data_desc", lambda: "SRC")
+    monkeypatch.setattr(scen, "interface", lambda tag=None: f"IFACE({tag})")
+    monkeypatch.setattr(scen, "output_format", lambda tag=None: f"OUT({tag})")
+    monkeypatch.setattr(scen, "simulator", lambda tag=None: f"SIM({tag})")
+
+    coding_desc = scen.get_scenario_all_desc(filtered_tag="feature")
+    assert "IFACE(factor)" in coding_desc
+    assert "OUT(factor)" in coding_desc
+    assert "SIM(factor)" in coding_desc
+
+    for kwargs in ({"filtered_tag": "factor"}, {"filtered_tag": "factors"}, {"action": "factor"}):
+        non_coding_desc = scen.get_scenario_all_desc(**kwargs)
+        assert "BG(factor)" in non_coding_desc
+        assert "SRC" in non_coding_desc
+        assert "SIM(factor)" in non_coding_desc
+        assert "IFACE(" not in non_coding_desc
+        assert "OUT(" not in non_coding_desc
+
+    model_desc = scen.get_scenario_all_desc(filtered_tag="model")
+    assert "IFACE(model)" in model_desc
+    assert "OUT(model)" in model_desc

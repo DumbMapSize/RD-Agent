@@ -11,6 +11,7 @@ from rdagent.scenarios.qlib.proposal.bandit import (
     Metrics,
     extract_metrics_from_experiment,
 )
+from rdagent.scenarios.qlib.proposal.factor_proposal import promoted_factor_names
 from rdagent.utils.agent.tpl import T
 
 
@@ -145,7 +146,11 @@ class QlibQuantHypothesisGen(FactorAndModelHypothesisGen):
             if len(trace.hist) < 6:
                 qaunt_rag = "Try the easiest and fastest factors to experiment with from various perspectives first."
             else:
-                qaunt_rag = "Now, you need to try factors that can achieve high IC (e.g., machine learning-based factors)! Do not include factors that are similar to those in the SOTA factor library!"
+                qaunt_rag = (
+                    "Prioritize orthogonal factors that address weaknesses noted in prior feedback "
+                    "(such as top-k selection, risk-neutralized ranking, or weak regimes). "
+                    "Do not duplicate factors already in the base or SOTA library."
+                )
         elif action == "model":
             qaunt_rag = "1. In Quantitative Finance, market data could be time-series, and GRU model/LSTM model are suitable for them. Do not generate GNN model as for now.\n2. Estimate the train/validation sample size from the configured market, daily frequency, and train/valid date windows. The estimate only needs to be order-of-magnitude accurate. Use it to choose conservative model capacity, batch size, and epochs; avoid oversized neural architectures. If you believe that the previous model itself is good but the training hyperparameters or model hyperparameters are not optimal, you can return the same model and adjust these parameters instead.\n"
 
@@ -155,7 +160,10 @@ class QlibQuantHypothesisGen(FactorAndModelHypothesisGen):
             if experiment.hypothesis.action == action:
                 last_experiment = experiment
                 last_hypothesis_and_feedback = T("scenarios.qlib.prompts:last_hypothesis_and_feedback").r(
-                    experiment=experiment, feedback=feedback, compact_factor_tasks=True
+                    experiment=experiment,
+                    feedback=feedback,
+                    compact_factor_tasks=True,
+                    include_training_log=(action != "factor"),
                 )
                 break
 
@@ -192,7 +200,25 @@ class QlibQuantHypothesisGen(FactorAndModelHypothesisGen):
                 hypothesis_and_feedback = "No previous hypothesis and feedback available."
 
         sota_hypothesis_and_feedback = None
-        if action == "model":
+        if action == "factor":
+            promoted_factors = promoted_factor_names(trace)
+            latest_sota_pair = next(
+                (
+                    (experiment, feedback)
+                    for experiment, feedback in reversed(trace.hist)
+                    if experiment.hypothesis.action == "factor" and feedback.decision is True
+                ),
+                None,
+            )
+            if latest_sota_pair is not None:
+                sota_exp, sota_fb = latest_sota_pair
+                sota_hypothesis_and_feedback = T("scenarios.qlib.prompts:factor_sota_summary").r(
+                    promoted_factors=promoted_factors,
+                    experiment=sota_exp,
+                    feedback=sota_fb,
+                    is_latest_experiment=(sota_exp is last_experiment),
+                )
+        elif action == "model":
             for i in range(len(trace.hist) - 1, -1, -1):
                 if trace.hist[i][0].hypothesis.action == "model" and trace.hist[i][1].decision is True:
                     sota_hypothesis_and_feedback = (

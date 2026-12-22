@@ -164,12 +164,12 @@ class QlibQuantScenario(Scenario):
             return common_description()
         elif filtered_tag == "hypothesis_and_experiment" or filtered_tag == "feedback":
             return common_description() + simulator(None)
-        elif filtered_tag == "factor" or filtered_tag == "feature" or filtered_tag == "factors":
+        elif filtered_tag == "feature":
             return common_description("factor") + interface("factor") + output("factor") + simulator("factor")
-        elif filtered_tag == "model" or filtered_tag == "model tuning":
+        elif filtered_tag in {"factor", "factors"} or action == "factor":
+            return common_description("factor") + simulator("factor")
+        elif filtered_tag == "model" or filtered_tag == "model tuning" or action == "model":
             return common_description("model") + interface("model") + output("model") + simulator("model")
-        elif action == "factor" or action == "model":
-            return common_description(action) + interface(action) + output(action) + simulator(action)
 
     @staticmethod
     def _combined_runtime(factor: str, model: str) -> str:

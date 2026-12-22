@@ -14,6 +14,23 @@ from rdagent.utils.agent.tpl import T
 QlibFactorHypothesis = Hypothesis
 
 
+def promoted_factor_names(trace: Trace) -> list[str]:
+    names: list[str] = []
+    for experiment, feedback in trace.hist:
+        if getattr(experiment.hypothesis, "action", "factor") != "factor" or feedback.decision is not True:
+            continue
+        tasks = [
+            task
+            for task in experiment.sub_tasks
+            if task is not None and getattr(task, "factor_name", None)
+        ]
+        implemented = [task for task in tasks if getattr(task, "factor_implementation", False)]
+        for task in implemented or tasks:
+            if task.factor_name not in names:
+                names.append(task.factor_name)
+    return names
+
+
 def _reusable_factor_baseline(trace: Trace, workspace: QlibFBWorkspace) -> QlibFactorExperiment | None:
     """Reuse the trace's evaluated baseline, independent of daily provider updates."""
     checked: set[int] = set()
@@ -107,11 +124,15 @@ class QlibFactorHypothesis2Experiment(FactorHypothesis2Experiment):
                 if not hasattr(trace.hist[i][0].hypothesis, "action") or trace.hist[i][0].hypothesis.action == "factor":
                     specific_trace.hist.insert(0, trace.hist[i])
             if len(specific_trace.hist) > 0:
-                hypothesis_and_feedback = T(
-                    "scenarios.qlib.prompts:quant_hypothesis_and_feedback"
-                    if isinstance(trace.scen, QlibQuantScenario)
-                    else "scenarios.qlib.prompts:hypothesis_and_feedback"
-                ).r(trace=specific_trace)
+                if isinstance(trace.scen, QlibQuantScenario):
+                    hypothesis_and_feedback = T("scenarios.qlib.prompts:quant_factor_experiment_history").r(
+                        trace=specific_trace,
+                        promoted_factors=promoted_factor_names(specific_trace),
+                    )
+                else:
+                    hypothesis_and_feedback = T("scenarios.qlib.prompts:hypothesis_and_feedback").r(
+                        trace=specific_trace
+                    )
             else:
                 hypothesis_and_feedback = "No previous hypothesis and feedback available."
 

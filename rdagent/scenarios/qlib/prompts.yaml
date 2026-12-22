@@ -46,12 +46,14 @@ quant_hypothesis_and_feedback: |-
   {% if task is not none and task.get_task_brief_information is defined %}
   {% if task.factor_name is defined %}
   factor_name: {{ task.factor_name }}
+  {% if feedback.decision is sameas true %}
   factor_description: {{ task.factor_description }}
   factor_formulation: {{ task.factor_formulation }}
   {% if task.variables is mapping %}
   variables: {{ task.variables.keys() | list }}
   {% else %}
   variables: {{ task.variables }}
+  {% endif %}
   {% endif %}
   {% else %}
   {{ task.get_task_brief_information() }}
@@ -74,6 +76,19 @@ quant_hypothesis_and_feedback: |-
   Hypothesis Evaluation: {{ feedback.hypothesis_evaluation }}
   Decision (Whether the hypothesis was successful): {{ feedback.decision }}
   =========================================================
+  {% endif %}
+  {% endfor %}
+
+quant_factor_experiment_history: |-
+  {% if promoted_factors %}
+  Promoted SOTA Factors (do not reuse these names): {{ promoted_factors | join(", ") }}
+  {% endif %}
+  {% for experiment, feedback in trace.hist %}
+  {% set names = experiment.sub_tasks | reject("none") | selectattr("factor_name", "defined") | map(attribute="factor_name") | list %}
+  {% if names %}
+  # Trial {{ loop.index }}: {{ names | join(", ") }} (Decision: {{ feedback.decision }})
+  {% else %}
+  # Trial {{ loop.index }}: {{ experiment.hypothesis.hypothesis if experiment.hypothesis.hypothesis is defined else experiment.hypothesis }} (Decision: {{ feedback.decision }})
   {% endif %}
   {% endfor %}
 
@@ -109,9 +124,11 @@ last_hypothesis_and_feedback: |-
   Backtest Result: {{ metrics }}
   {% endif %}
   {% endif %}
+  {% if include_training_log | default(true) and experiment.stdout %}
   Training Log: 
   Here, you need to focus on analyzing whether there are any issues with the training. If any problems are identified, you must correct them in the next iteration and clearly describe how the changes will be made in the hypothesis.
   {{ experiment.stdout }} 
+  {% endif %}
   Observation: {{ feedback.observations }}
   Evaluation: {{ feedback.hypothesis_evaluation }}
   Decision (Whether this experiment is SOTA): {{ feedback.decision }}
@@ -143,6 +160,28 @@ sota_hypothesis_and_feedback: |-
   Observation: {{ feedback.observations }}
   Evaluation: {{ feedback.hypothesis_evaluation }}
   Decision (Whether this experiment is SOTA): {{ feedback.decision }}
+
+factor_sota_summary: |-
+  {% if promoted_factors %}
+  Promoted SOTA Factors ({{ promoted_factors | length }}): {{ promoted_factors | join(", ") }}
+  {% endif %}
+  {% if is_latest_experiment %}
+  The latest trial above is also the current SOTA.
+  {% else %}
+  {% if experiment.result is not none %}
+  {% set metrics = experiment.result.reindex([
+    "Rank IC",
+    "1day.excess_return_with_cost.annualized_return",
+    "1day.excess_return_with_cost.information_ratio",
+    "1day.excess_return_with_cost.max_drawdown",
+  ]).dropna() %}
+  {% if not metrics.empty %}
+  Latest SOTA Backtest Result: {{ metrics }}
+  {% endif %}
+  {% endif %}
+  Latest SOTA Observation: {{ feedback.observations }}
+  Latest SOTA Evaluation: {{ feedback.hypothesis_evaluation }}
+  {% endif %}
 
 hypothesis_output_format: |-
   The output should follow JSON format. The schema is as follows:
@@ -193,7 +232,7 @@ factor_hypothesis_specification: |-
     - Concisely explain why these factors are expected to work.
     - Avoid complex or combined factors initially.
   3. **Gradual Complexity Increase:**
-    - Introduce more complex factors (e.g. machine learning based factors, factors use mult-dimentional factor raw data, etc.) as more experimental results are gathered.
+    - Introduce richer economic structures (e.g. cross-panel interactions, conditional or regime-aware factors using multi-dimensional raw data) as more experimental results are gathered.
     - Combine factors only after simpler ones are tested and validated.
   4. **New Directions and Optimizations:**
     - If multiple consecutive iterations fail to produce factors surpassing SOTA, consider switching to a new direction and can starting with simple factors again.
