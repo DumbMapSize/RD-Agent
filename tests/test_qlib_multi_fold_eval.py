@@ -88,7 +88,7 @@ def test_templates_share_a_self_contained_rolling_schedule(path, cn_calendar):
     rolling.validate_rolling_dates(config, bounds)
 
     is_lgbm = config["task"]["model"]["class"] == "LGBModel"
-    assert seeds == ([42, 123, 2024] if is_lgbm else [42])
+    assert seeds == ([42, 123, 2024, 7, 101, 999, 17, 256, 4096] if is_lgbm else [42])
     assert multi._parse_eval_topks(config["multi_fold"]) == [20, 30]
     assert multi._parse_two_stage(config["multi_fold"]).enabled is is_lgbm
     if is_lgbm:

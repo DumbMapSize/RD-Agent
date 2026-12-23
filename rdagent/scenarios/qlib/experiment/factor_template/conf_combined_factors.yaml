@@ -79,7 +79,7 @@ multi_fold:
         valid_months: 12
         purge_trading_days: 2
         label_horizon: 2
-    seeds: [42, 123, 2024]
+    seeds: [42, 123, 2024, 7, 101, 999, 17, 256, 4096]
     blend: rank_avg
     eval_topks: [20, 30]
     two_stage:

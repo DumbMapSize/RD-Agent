@@ -151,6 +151,19 @@ class QlibQuantHypothesisGen(FactorAndModelHypothesisGen):
                     "(such as top-k selection, risk-neutralized ranking, or weak regimes). "
                     "Do not duplicate factors already in the base or SOTA library."
                 )
+            trailing_rejects = 0
+            for experiment, feedback in reversed(trace.hist):
+                if experiment.hypothesis.action != "factor":
+                    continue
+                if feedback.decision is True:
+                    break
+                trailing_rejects += 1
+            if trailing_rejects >= 3:
+                qaunt_rag = (
+                    f"{qaunt_rag} The last {trailing_rejects} factor trials did not beat SOTA; "
+                    "if recent attempts stay in the same factor family or data modality, override the latest "
+                    "local refinement and pivot to a distinct economic mechanism or underused dataset."
+                )
         elif action == "model":
             qaunt_rag = "1. In Quantitative Finance, market data could be time-series, and GRU model/LSTM model are suitable for them. Do not generate GNN model as for now.\n2. Estimate the train/validation sample size from the configured market, daily frequency, and train/valid date windows. The estimate only needs to be order-of-magnitude accurate. Use it to choose conservative model capacity, batch size, and epochs; avoid oversized neural architectures. If you believe that the previous model itself is good but the training hyperparameters or model hyperparameters are not optimal, you can return the same model and adjust these parameters instead.\n"
 

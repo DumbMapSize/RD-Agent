@@ -778,3 +778,36 @@ def test_quant_scenario_limits_factor_coding_interface_to_feature_tag(monkeypatc
     model_desc = scen.get_scenario_all_desc(filtered_tag="model")
     assert "IFACE(model)" in model_desc
     assert "OUT(model)" in model_desc
+
+
+def test_factor_rag_adds_pivot_nudge_only_after_three_consecutive_rejects(monkeypatch):
+    monkeypatch.setattr(QUANT_PROP_SETTING, "action_selection", "factor")
+    scenario = DummyQuantScenario()
+
+    def make_exp(action, marker):
+        return SimpleNamespace(
+            hypothesis=DummyHypothesis(action, f"{marker}-hyp", f"{marker}-reason"),
+            sub_tasks=[FactorTask(marker, "d", "f", factor_implementation=True)] if action == "factor" else [],
+            result=None,
+            stdout="",
+        )
+
+    trace = QuantTrace(scenario)
+    trace.hist = [
+        (make_exp("factor", "SotaFactor"), make_feedback(True)),
+        (make_exp("factor", "Rej1"), make_feedback(False)),
+        (make_exp("factor", "Rej2"), make_feedback(False)),
+    ]
+    ctx_2, _ = QlibQuantHypothesisGen(scenario).prepare_context(trace)
+    assert "did not beat SOTA" not in ctx_2["RAG"]
+
+    # Model rounds in between should not reset or inflate the factor streak.
+    trace.hist.append((make_exp("model", "ModelTrial"), make_feedback(True)))
+    trace.hist.append((make_exp("factor", "Rej3"), make_feedback(False)))
+    ctx_3, _ = QlibQuantHypothesisGen(scenario).prepare_context(trace)
+    assert "The last 3 factor trials did not beat SOTA" in ctx_3["RAG"]
+
+    # An accepted factor resets the streak.
+    trace.hist.append((make_exp("factor", "NewSota"), make_feedback(True)))
+    ctx_reset, _ = QlibQuantHypothesisGen(scenario).prepare_context(trace)
+    assert "did not beat SOTA" not in ctx_reset["RAG"]

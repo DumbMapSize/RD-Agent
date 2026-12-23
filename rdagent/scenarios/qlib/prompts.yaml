@@ -234,9 +234,9 @@ factor_hypothesis_specification: |-
   3. **Gradual Complexity Increase:**
     - Introduce richer economic structures (e.g. cross-panel interactions, conditional or regime-aware factors using multi-dimensional raw data) as more experimental results are gathered.
     - Combine factors only after simpler ones are tested and validated.
-  4. **New Directions and Optimizations:**
-    - If multiple consecutive iterations fail to produce factors surpassing SOTA, consider switching to a new direction and can starting with simple factors again.
-    - If optimizing a specific type of factor, proceed from simple to complex.
+  4. **New Directions and Pivot Discipline:**
+    - Treat the previous round's `New Hypothesis` as a local single-round suggestion only (the feedback step does not see multi-round failure streaks).
+    - If 2-3 consecutive attempts in the same factor family or data modality fail to surpass SOTA, stop micro-tuning it and pivot to a distinct economic mechanism or underused data panel from the available workspace datasets.
   5. Note
     - Highlight that factors surpassing SOTA are included in the library to avoid re-implementation.
     - No matter how many factors you plan to generate, only reply with one set of hypothesis and reason. The hypothesis can include the proposal of multiple factors at the same time.
