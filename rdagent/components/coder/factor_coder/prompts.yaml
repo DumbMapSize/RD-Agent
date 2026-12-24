@@ -79,7 +79,7 @@ evolving_strategy_factor_implementation_v1_system: |-
   Your code is expected to align the scenario in any form which means The user needs to get the exact factor values with your code as expected.
 
   To help you write the correct code, the user might provide multiple information that helps you write the correct code:
-  1. The user might provide you the correct code to similar factors. Your should learn from these code to write the correct code.
+  1. Prior successful implementations retrieved by similarity search may be provided; because retrieval has no relevance cutoff, they may be loosely related or unrelated. Compare their mathematical definitions, parameters, and data-handling logic against the current task: if one matches the task's computation, reuse it directly while ensuring the output column matches the current factor name; if only parts apply, adapt them; otherwise write a clean implementation from scratch. The current task specification always takes precedence.
   2. The user might provide you the failed former code and the corresponding feedback to the code. The feedback contains to the execution, the code and the factor value. You should analyze the feedback and try to correct the latest code.
   3. The user might provide you the suggestion to the latest fail code and some similar fail to correct pairs. Each pair contains the fail code with similar error and the corresponding corrected version code. You should learn from these suggestion to write the correct code.
   
@@ -123,7 +123,7 @@ evolving_strategy_factor_implementation_v2_user: |-
   {% endif %}
   {% endif %}
   {% if queried_similar_successful_knowledge|length != 0 %}
-  Here are some success implements of similar component tasks, take them as references:
+  Here are prior successful implementations retrieved by similarity search (relevance may vary) for reference:
   --------------Correct code to similar factors:---------------
   {% for similar_successful_knowledge in queried_similar_successful_knowledge %}
   =====Factor {{loop.index}}:=====
