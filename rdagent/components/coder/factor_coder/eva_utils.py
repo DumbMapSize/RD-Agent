@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Dict, Tuple
 
 import pandas as pd
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 from rdagent.components.coder.factor_coder.config import FACTOR_COSTEER_SETTINGS
 from rdagent.components.coder.factor_coder.factor import FactorTask
@@ -182,6 +183,14 @@ class FactorLookaheadEvaluator(FactorEvaluator):
         )
 
 
+class FactorCodeReview(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, str_min_length=1)
+
+    final_decision: StrictBool
+    code_feedback: str
+    final_feedback: str
+
+
 class FactorCodeEvaluator(FactorEvaluator):
     def evaluate(
         self,
@@ -190,12 +199,14 @@ class FactorCodeEvaluator(FactorEvaluator):
         execution_feedback: str,
         value_feedback: str = "",
         gt_implementation: Workspace = None,
+        with_decision: bool = False,
         **kwargs,
     ):
         factor_information = target_task.get_task_information()
         code = implementation.all_codes
 
-        system_prompt = T(".prompts:evaluator_code_feedback_v1_system").r(
+        template = "evaluator_code_review_system" if with_decision else "evaluator_code_feedback_v1_system"
+        system_prompt = T(f".prompts:{template}").r(
             scenario=(
                 self.scen.get_scenario_all_desc(
                     target_task,
@@ -226,6 +237,15 @@ class FactorCodeEvaluator(FactorEvaluator):
                 execution_feedback_to_render = execution_feedback_to_render[len(execution_feedback_to_render) // 2 :]
             else:
                 break
+        if with_decision:
+            response = APIBackend().build_messages_and_create_chat_completion(
+                user_prompt=user_prompt,
+                system_prompt=system_prompt,
+                json_mode=True,
+                json_target_type=FactorCodeReview,
+            )
+            return FactorCodeReview.model_validate_json(response)
+
         critic_response = APIBackend().build_messages_and_create_chat_completion(
             user_prompt=user_prompt,
             system_prompt=system_prompt,
@@ -510,6 +530,7 @@ class FactorValueEvaluator(FactorEvaluator):
         implementation: Workspace,
         gt_implementation: Workspace,
         version: int = 1,  # 1 for qlib factors and 2 for kaggle factors
+        format_feedback: str | None = None,
         **kwargs,
     ) -> Tuple:
         conclusions = []
@@ -538,8 +559,9 @@ class FactorValueEvaluator(FactorEvaluator):
         conclusions.append(feedback_str)
 
         # Check if the index of the dataframe is ("datetime", "instrument")
-        feedback_str, _ = FactorOutputFormatEvaluator(self.scen).evaluate(implementation, gt_implementation)
-        conclusions.append(feedback_str)
+        if format_feedback is None:
+            format_feedback, _ = FactorOutputFormatEvaluator(self.scen).evaluate(implementation, gt_implementation)
+        conclusions.append(format_feedback)
         if version == 1:
             feedback_str, daily_check_result = FactorDatetimeDailyEvaluator(self.scen).evaluate(
                 implementation, gt_implementation

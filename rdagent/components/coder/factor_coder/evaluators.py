@@ -81,6 +81,8 @@ class FactorEvaluatorForCoder(CoSTEEREvaluator):
             )
 
             # 2. Get factor value feedback
+            describe_output = getattr(self.scen, "describe_factor_output", None)
+            combined_review = target_task.version == 1 and gt_implementation is None and callable(describe_output)
             if gen_df is None:
                 factor_feedback.value_feedback = "No factor value generated, skip value evaluation."
                 factor_feedback.value_generated_flag = False
@@ -91,12 +93,29 @@ class FactorEvaluatorForCoder(CoSTEEREvaluator):
                     factor_feedback.value_feedback,
                     decision_from_value_check,
                 ) = self.value_evaluator.evaluate(
-                    implementation=implementation, gt_implementation=gt_implementation, version=target_task.version
+                    implementation=implementation,
+                    gt_implementation=gt_implementation,
+                    version=target_task.version,
+                    format_feedback=describe_output(gen_df, target_task.factor_name) if combined_review else None,
                 )
 
             factor_feedback.final_decision_based_on_gt = gt_implementation is not None
 
-            if decision_from_value_check is not None and decision_from_value_check is True:
+            if combined_review:
+                review = self.code_evaluator.evaluate(
+                    target_task=target_task,
+                    implementation=implementation,
+                    execution_feedback=factor_feedback.execution_feedback,
+                    value_feedback=factor_feedback.value_feedback,
+                    with_decision=True,
+                )
+                factor_feedback.code_feedback = review.code_feedback
+                factor_feedback.final_decision = review.final_decision
+                factor_feedback.final_feedback = review.final_feedback
+                if review.final_decision and (gen_df is None or decision_from_value_check is False):
+                    factor_feedback.final_decision = False
+                    factor_feedback.final_feedback = "Execution or value check failed. " + factor_feedback.value_feedback
+            elif decision_from_value_check is not None and decision_from_value_check is True:
                 # To avoid confusion, when same_value_or_high_correlation is True, we do not need code feedback
                 factor_feedback.code_feedback = "Final decision is True and there are no code critics."
                 factor_feedback.final_decision = decision_from_value_check

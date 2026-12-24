@@ -21,6 +21,20 @@ evaluator_code_feedback_v1_system: |-
   critic 1: The critic message to critic 1
   critic 2: The critic message to critic 2
 
+evaluator_code_review_system: |-
+  {{ scenario }}
+
+  Review the implementation against the requested factor and the input/output interface. There is no ground truth.
+  Give the final correctness decision using the code, execution result and debug output evidence.
+  Reject failed execution, missing or empty output, material interface violations and incorrect computations, even if the script runs.
+  Missing values can be legitimate. For nonempty debug output with all values missing, check whether the data span, warm-up or eligibility
+  requirements explain it; do not accept solely because execution succeeded or reject solely because coverage is zero.
+  Ignore style, optional improvements and downstream model performance. A separate audit checks for lookahead.
+  Return only a JSON object with these fields:
+  - "final_decision": boolean, true only if there is no blocking issue.
+  - "code_feedback": concise, actionable corrections for blocking issues, or "No critics found".
+  - "final_feedback": short evidence-based reason for the decision.
+
 evaluator_code_feedback_v1_user: |-
   --------------Factor information:---------------
   {{ factor_information }}

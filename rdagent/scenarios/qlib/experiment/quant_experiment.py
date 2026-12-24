@@ -1,6 +1,9 @@
 from copy import deepcopy
 from pathlib import Path
 
+import numpy as np
+import pandas as pd
+
 # Factor
 from rdagent.components.coder.factor_coder.config import get_factor_env
 from rdagent.components.coder.factor_coder.factor import (
@@ -68,6 +71,33 @@ class QlibQuantScenario(Scenario):
 
     def get_source_data_desc(self) -> str:
         return self._source_data
+
+    @staticmethod
+    def describe_factor_output(df: pd.DataFrame, factor_name: str) -> str:
+        """Report debug output evidence, not a verdict on factor validity."""
+        if not isinstance(df, pd.DataFrame):
+            return f"Expected a DataFrame, got {type(df).__name__}."
+        details = [f"Debug output: {len(df)} rows, {len(df.columns)} columns."]
+        if list(df.index.names) != ["datetime", "instrument"]:
+            details.append(f"Expected index (datetime, instrument), got {df.index.names}.")
+        else:
+            dates = pd.to_datetime(df.index.get_level_values("datetime"), errors="coerce")
+            details.append(f"Dates: {dates.min()} to {dates.max()}, {dates.nunique()} distinct.")
+            if dates.hasnans:
+                details.append("Missing or invalid dates.")
+        if not df.index.is_unique:
+            details.append("Duplicate index rows.")
+        if list(df.columns) != [factor_name]:
+            details.append(f"Expected only column {factor_name!r}, got {list(df.columns[:5])!r}.")
+        if len(df.columns) == 1:
+            values = df.iloc[:, 0]
+            details.append(f"Dtype: {values.dtype}.")
+            if not pd.api.types.is_numeric_dtype(values):
+                details.append("Expected numeric factor values.")
+            elif len(values):
+                finite = np.isfinite(values).sum()
+                details.append(f"Finite values: {finite}/{len(values)}, missing: {values.isna().mean():.2%}.")
+        return " ".join(details)
 
     def output_format(self, tag=None) -> str:
         assert tag in [None, "factor", "model"]
