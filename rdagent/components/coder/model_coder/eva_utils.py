@@ -2,6 +2,7 @@ import json
 from typing import Dict, Tuple
 
 import numpy as np
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 from rdagent.components.coder.CoSTEER.evaluators import CoSTEEREvaluator
 from rdagent.components.coder.model_coder.model import ModelFBWorkspace, ModelTask
@@ -61,6 +62,14 @@ def value_evaluator(
         )
 
 
+class ModelCodeReview(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, str_min_length=1)
+
+    final_decision: StrictBool
+    code_feedback: str
+    final_feedback: str
+
+
 class ModelCodeEvaluator(CoSTEEREvaluator):
     def evaluate(
         self,
@@ -69,6 +78,7 @@ class ModelCodeEvaluator(CoSTEEREvaluator):
         gt_implementation: Workspace,
         model_execution_feedback: str = "",
         model_value_feedback: str = "",
+        review_interface: str | None = None,
     ):
         assert isinstance(target_task, ModelTask)
         assert isinstance(implementation, ModelFBWorkspace)
@@ -78,13 +88,16 @@ class ModelCodeEvaluator(CoSTEEREvaluator):
         model_task_information = target_task.get_task_information()
         code = implementation.all_codes
 
-        system_prompt = T(".prompts:evaluator_code_feedback.system").r(
-            scenario=(
-                self.scen.get_scenario_all_desc(target_task, filtered_tag=target_task.model_type)
-                if self.scen is not None
-                else "No scenario description."
+        if review_interface is not None:
+            system_prompt = T(".prompts:evaluator_code_review_system").r(interface=review_interface)
+        else:
+            system_prompt = T(".prompts:evaluator_code_feedback.system").r(
+                scenario=(
+                    self.scen.get_scenario_all_desc(target_task, filtered_tag=target_task.model_type)
+                    if self.scen is not None
+                    else "No scenario description."
+                )
             )
-        )
         execution_feedback_to_render = model_execution_feedback
         for _ in range(10):  # 10 times to split the content is enough
             user_prompt = T(".prompts:evaluator_code_feedback.user").r(
@@ -104,6 +117,15 @@ class ModelCodeEvaluator(CoSTEEREvaluator):
                 execution_feedback_to_render = execution_feedback_to_render[len(execution_feedback_to_render) // 2 :]
             else:
                 break
+
+        if review_interface is not None:
+            response = APIBackend().build_messages_and_create_chat_completion(
+                user_prompt=user_prompt,
+                system_prompt=system_prompt,
+                json_mode=True,
+                json_target_type=ModelCodeReview,
+            )
+            return ModelCodeReview.model_validate_json(response)
 
         critic_response = APIBackend().build_messages_and_create_chat_completion(
             user_prompt=user_prompt,

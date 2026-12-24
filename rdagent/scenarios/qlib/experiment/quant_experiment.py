@@ -115,6 +115,10 @@ class QlibQuantScenario(Scenario):
         else:
             return model_output_format
 
+    def model_review_interface(self) -> str:
+        # The execution harness, not model.py, handles output serialization.
+        return self.interface("model")
+
     def interface(self, tag=None) -> str:
         assert tag in [None, "factor", "model"]
         factor_interface = (

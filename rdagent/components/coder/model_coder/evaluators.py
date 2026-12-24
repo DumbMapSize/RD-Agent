@@ -79,22 +79,33 @@ class ModelCoSTEEREvaluator(CoSTEEREvaluator):
             (batch_size, self.scen.model_output_channel if hasattr(self.scen, "model_output_channel") else 1),
         )
         value_feedback, value_decision = value_evaluator(gen_np_array, gt_np_array)
-        code_feedback, _ = ModelCodeEvaluator(scen=self.scen).evaluate(
+        interface = getattr(self.scen, "model_review_interface", None)
+        combined_review = target_task.version == 1 and gt_implementation is None and callable(interface)
+        review = ModelCodeEvaluator(scen=self.scen).evaluate(
             target_task=target_task,
             implementation=implementation,
             gt_implementation=gt_implementation,
             model_execution_feedback=model_execution_feedback,
             model_value_feedback="\n".join([shape_feedback, value_feedback]),
+            review_interface=interface() if combined_review else None,
         )
-        final_feedback, final_decision = ModelFinalEvaluator(scen=self.scen).evaluate(
-            target_task=target_task,
-            implementation=implementation,
-            gt_implementation=gt_implementation,
-            model_execution_feedback=model_execution_feedback,
-            model_shape_feedback=shape_feedback,
-            model_value_feedback=value_feedback,
-            model_code_feedback=code_feedback,
-        )
+        if combined_review:
+            code_feedback = review.code_feedback
+            final_feedback, final_decision = review.final_feedback, review.final_decision
+            if final_decision and gen_np_array is None:
+                final_decision = False
+                final_feedback = model_execution_feedback
+        else:
+            code_feedback, _ = review
+            final_feedback, final_decision = ModelFinalEvaluator(scen=self.scen).evaluate(
+                target_task=target_task,
+                implementation=implementation,
+                gt_implementation=gt_implementation,
+                model_execution_feedback=model_execution_feedback,
+                model_shape_feedback=shape_feedback,
+                model_value_feedback=value_feedback,
+                model_code_feedback=code_feedback,
+            )
 
         return ModelSingleFeedback(
             execution_feedback=model_execution_feedback,

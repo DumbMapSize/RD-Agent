@@ -87,6 +87,18 @@ evolving_strategy_model_coder:
         {% endfor %}
         {% endif %}
 
+evaluator_code_review_system: |-
+    Review model.py against the requested architecture and this interface:
+    {{ interface }}
+
+    Use the source, execution result and output shape to decide correctness. There is no ground truth.
+    Reject execution failures, missing or incorrectly shaped outputs, and material discrepancies with the model specification.
+    The trainer handles training settings and evaluation. Do not require their implementation in model.py.
+    Ignore optional improvements and style. Return only a JSON object with these fields:
+    - "final_decision": boolean, true only if there is no blocking issue.
+    - "code_feedback": concise, actionable corrections for blocking issues, or "No critics found".
+    - "final_feedback": short evidence-based reason for the decision.
+
 evaluator_code_feedback:
     system: |-
         User is trying to implement some models in the following scenario:
