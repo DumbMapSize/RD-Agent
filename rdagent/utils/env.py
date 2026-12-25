@@ -12,7 +12,6 @@ import json
 import os
 import pickle
 import re
-import select
 import shutil
 import subprocess
 import time
@@ -545,61 +544,32 @@ class LocalEnv(Env[ASpecificLocalConf]):
                 cwd=cwd,
                 env={**os.environ, **env},
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 text=True,
+                errors="replace",
                 shell=True,
                 bufsize=1,
-                universal_newlines=True,
             )
 
-            # Setup polling
-            if process.stdout is None or process.stderr is None:
-                raise RuntimeError("The subprocess did not correctly create stdout/stderr pipes")
+            if process.stdout is None:
+                raise RuntimeError("The subprocess did not correctly create stdout pipe")
 
+            console = Console()
             if self.conf.live_output:
-                stdout_fd = process.stdout.fileno()
-                stderr_fd = process.stderr.fileno()
-
-                poller = select.poll()
-                poller.register(stdout_fd, select.POLLIN)
-                poller.register(stderr_fd, select.POLLIN)
-
-                combined_output = ""
-                while True:
-                    if process.poll() is not None:
-                        break
-                    events = poller.poll(100)
-                    for fd, event in events:
-                        if event & select.POLLIN:
-                            if fd == stdout_fd:
-                                while True:
-                                    output = process.stdout.readline()
-                                    if output == "":
-                                        break
-                                    Console().print(output.strip(), markup=False)
-                                    combined_output += output
-                            elif fd == stderr_fd:
-                                while True:
-                                    error = process.stderr.readline()
-                                    if error == "":
-                                        break
-                                    Console().print(error.strip(), markup=False)
-                                    combined_output += error
-
-                # Capture any final output
-                remaining_output, remaining_error = process.communicate()
-                if remaining_output:
-                    Console().print(remaining_output.strip(), markup=False)
-                    combined_output += remaining_output
-                if remaining_error:
-                    Console().print(remaining_error.strip(), markup=False)
-                    combined_output += remaining_error
+                chunks: list[str] = []
+                try:
+                    for output in process.stdout:
+                        console.print(output.rstrip("\r\n"), markup=False)
+                        chunks.append(output)
+                finally:
+                    process.stdout.close()
+                process.wait()
+                combined_output = "".join(chunks)
             else:
                 # Sacrifice real-time output to avoid possible standard I/O hangs
-                out, err = process.communicate()
-                Console().print(out, end="", markup=False)
-                Console().print(err, end="", markup=False)
-                combined_output = out + err
+                out, _ = process.communicate()
+                console.print(out, end="", markup=False)
+                combined_output = out
 
             return_code = process.returncode
             print(Rule("[bold green]LocalEnv Logs End[/bold green]", style="dark_orange"))
