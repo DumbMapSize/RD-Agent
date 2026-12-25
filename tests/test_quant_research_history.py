@@ -123,15 +123,27 @@ def test_history_templates_render_available_backtest_metrics_in_order(template_n
 def test_factor_history_keeps_details_for_promoted_and_compacts_rejected():
     accepted_task = FactorTask(
         factor_name="accepted-factor",
-        factor_description="accepted-description",
+        factor_description="accepted-summary-line\naccepted-detail-line",
         factor_formulation="accepted-formula",
         variables={"price-marker": "long-variable-explanation-marker"},
     )
-    rejected_task = FactorTask(
+    rejected_multiline_task = FactorTask(
         factor_name="rejected-factor",
-        factor_description="rejected-description",
+        factor_description="\n  rejected-summary-line  \nrejected-detail-line",
         factor_formulation="rejected-formula",
         variables={"vol-marker": "rejected-variable-explanation"},
+    )
+    rejected_singleline_task = FactorTask(
+        factor_name="rejected-singleline-factor",
+        factor_description="rejected-singleline-description",
+        factor_formulation="rejected-singleline-formula",
+        variables={},
+    )
+    rejected_blank_task = FactorTask(
+        factor_name="rejected-blank-factor",
+        factor_description="   \n  ",
+        factor_formulation="rejected-blank-formula",
+        variables={},
     )
     accepted_exp = SimpleNamespace(
         hypothesis=DummyHypothesis("factor", "accepted-hypothesis", "accepted-reason"),
@@ -140,7 +152,7 @@ def test_factor_history_keeps_details_for_promoted_and_compacts_rejected():
     )
     rejected_exp = SimpleNamespace(
         hypothesis=DummyHypothesis("factor", "rejected-hypothesis", "rejected-reason"),
-        sub_tasks=[rejected_task],
+        sub_tasks=[rejected_multiline_task, rejected_singleline_task, rejected_blank_task],
         result=None,
     )
     trace = Trace(DummyQuantScenario())
@@ -151,11 +163,16 @@ def test_factor_history_keeps_details_for_promoted_and_compacts_rejected():
     for marker in (
         "accepted-reason",
         "accepted-factor",
-        "accepted-description",
+        "accepted-summary-line",
+        "accepted-detail-line",
         "accepted-formula",
         "price-marker",
         "rejected-reason",
         "rejected-factor",
+        "rejected-summary-line",
+        "rejected-singleline-factor",
+        "rejected-singleline-description",
+        "rejected-blank-factor",
         "observation-marker",
         "evaluation-marker",
     ):
@@ -164,8 +181,10 @@ def test_factor_history_keeps_details_for_promoted_and_compacts_rejected():
         "accepted-hypothesis",
         "rejected-hypothesis",
         "long-variable-explanation-marker",
-        "rejected-description",
+        "rejected-detail-line",
         "rejected-formula",
+        "rejected-singleline-formula",
+        "rejected-blank-formula",
         "vol-marker",
     ):
         assert omitted not in rendered

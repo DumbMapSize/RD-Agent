@@ -54,6 +54,8 @@ quant_hypothesis_and_feedback: |-
   {% else %}
   variables: {{ task.variables }}
   {% endif %}
+  {% elif task.factor_description and task.factor_description.strip() %}
+  factor_description: {{ task.factor_description.strip().splitlines()[0].strip() }}
   {% endif %}
   {% else %}
   {{ task.get_task_brief_information() }}
@@ -245,7 +247,7 @@ factor_experiment_output_format: |-
   The output should follow JSON format. The schema is as follows:
   {
       "factor name 1": {
-          "description": "description of factor 1, start with its type, e.g. [Momentum Factor]",
+          "description": "First line: [Factor Type] concise one-sentence summary of the computation (e.g. [Momentum Factor] ...). Put any additional implementation details on subsequent lines.",
           "formulation": "latex formulation of factor 1",
           "variables": {
               "variable or function name 1": "description of variable or function 1",
@@ -253,7 +255,7 @@ factor_experiment_output_format: |-
           }
       },
       "factor name 2": {
-          "description": "description of factor 2, start with its type, e.g. [Machine Learning based Factor]",
+          "description": "First line: [Factor Type] concise one-sentence summary of the computation (e.g. [Volume-Price Factor] ...). Put any additional implementation details on subsequent lines.",
           "formulation": "latex formulation of factor 2",
           "variables": {
               "variable or function name 1": "description of variable or function 1",
