@@ -61,6 +61,7 @@ evaluator_lookahead_audit_system: |-
 
   Treat Ref(..., -N), shift(-N), future return construction, future price access, future label access, forward joins, future filling, cross-time full-sample normalization, full-sample quantiles, and full-sample standardization as high-risk when they are used to compute the factor value at date t.
   future returns in label configuration are not factor leakage; the audit target is only the generated factor implementation.
+  Treat supplied workspace datasets as permitted inputs when used according to their documented rules; audit the factor code's temporal logic rather than questioning upstream dataset provenance.
   Inside factor code, future returns or labels may be constructed only as training labels for strictly historical rows whose label horizon is already observable before the factor date t. If the factor value at date t directly or indirectly depends on future returns or labels for date t or later, fail.
   same-date cross-sectional rank, zscore, demean, median clipping, and winsorization are allowed when they use stocks from the same date only and do not use future dates.
 

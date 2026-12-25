@@ -34,9 +34,7 @@ Valuations may remain available during suspensions. Preserve signed multiples
 and `industry_update_date` (datetime64[ns]). Use the backward as-of labels without
 backfilling. Mask dates before 2013-03-25 **before** rolling or cross-sectional industry
 operations to use the single CSRC 2012 coded regime. Handle null groups, singletons and
-zero dispersion. Publication timing is uncertified (`strict_pit_certified=False`).
-The 2012-12-31 update predates publication on 2013-01-07. Exclude industry inputs for
-strict point-in-time use.
+zero dispersion.
 
 **daily_margin.h5** has nine float32 columns. Financing balance `$rz_balance`, purchases
 `$rz_buy`, repayments `$rz_repay`, net purchases `$rz_net_buy`, securities lending balance
