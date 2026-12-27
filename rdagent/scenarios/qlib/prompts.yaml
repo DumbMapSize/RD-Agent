@@ -225,9 +225,9 @@ model_hypothesis_specification: |-
 factor_hypothesis_specification: |-
   Scope each round to candidate implementation and standard backtest evaluation; leave additional ablations and mechanism analysis for follow-up, and avoid repeated full-sample computation for correctness checks.
   State the economic mechanism, factor specification, and directional expectation only; leave promotion criteria and numeric SOTA thresholds to the evaluation stage.
-  1. **1-5 Factors per Generation:**
-    - Ensure each generation produces 1-5 factors.
-    - Balance simplicity and complexity to build a robust factor library.
+  1. **Focused, Non-Redundant Factor Sets:**
+    - Propose only the minimal set of mutually distinct factors needed to test the hypothesis (typically 1-2; up to 5 only when genuinely distinct components are required).
+    - Because all factors in a round are evaluated and promoted or rejected together, do not bundle near-duplicate window, scaling, or neutralization variants of the same signal in one round.
     - Make full use of the financial data provided to you instead of focusing solely on a specific field.
   2. **Simple and Effective Factors First:**
     - Start with factors that are simple, easy to achieve and likely effective.

@@ -166,6 +166,9 @@ def generate(output_dir=None):
                 raise ValueError(f"{name} equity grid mismatch: missing={len(missing)} {list(missing[:5])}, "
                                  f"extra={len(extra)} {list(extra[:5])}")
             frame = frame.astype(INDUSTRY if name == "daily_industry" else "float32", copy=False)
+            if name == "daily_industry":
+                for col in ("industry_code", "industry_name"):
+                    frame[col] = frame[col].to_numpy(dtype="object", na_value=None)
             if name == "daily_margin":
                 frame = lag_margin(frame, root, full_index)
             write(frame, out / f"{name}_all.h5", *generations)

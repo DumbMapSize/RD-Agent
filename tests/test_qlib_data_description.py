@@ -218,8 +218,11 @@ def source_bundle(tmp_path, monkeypatch):
     basic = pd.DataFrame(2, index=generate.equities(index), columns=generate.BASIC)
     industry = pd.DataFrame({"industry_code": "C01", "industry_name": "测试", "industry_id": 123,
                              "industry_update_date": pd.Timestamp("2011-01-01")}, index=basic.index)
+    industry["industry_code"] = industry["industry_code"].astype("string")
+    industry["industry_name"] = industry["industry_name"].astype("string")
     industry["industry_id"] = industry["industry_id"].astype("Int32")
-    industry.iloc[0, 2] = pd.NA
+    industry.iloc[0, :3] = pd.NA
+    industry.loc[(pd.Timestamp("2015-01-05"), "SH600000"), ["industry_code", "industry_name", "industry_id"]] = pd.NA
     for name, data in (("basic", basic), ("industry", industry)):
         data.to_parquet(root / f"panels/daily_{name}.parquet")
     for name in ("schema", "audit"):
@@ -260,6 +263,10 @@ def test_generate_publish_and_stable_description(source_bundle, monkeypatch):
                 assert actual.dtypes.eq("float32").all()
             else:
                 assert actual.dtypes.astype(str).to_dict() == generate.INDUSTRY
+                for col in ("industry_code", "industry_name"):
+                    arr = actual[col].to_numpy()
+                    assert not any(v is pd.NA for v in arr)
+                    assert (arr != "").dtype == bool
             assert utils.get_file_desc(path) == utils.get_file_desc(path)
             assert all(f"{k}: {v}" in utils.get_file_desc(path) for k, v in actual.dtypes.items())
     original = (full / "daily_pv.h5").read_bytes()
