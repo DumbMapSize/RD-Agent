@@ -12,7 +12,7 @@ qlib_quant_background: |-
 qlib_factor_background: |-
   The factor is a characteristic or variable used in quant investment that can help explain the returns and risks of a portfolio or a single asset. Factors are used by investors to identify and exploit sources of excess returns, and they are central to many quantitative investment strategies.
   Each number in the factor represents a physics value to an instrument on a day.
-  User will train a model to predict the 2-trading-session forward return (`Ref($close, -2) / Ref($open, -1) - 1`, from day t+1 open to day t+2 close; cross-sectionally risk-neutralized during training via CSRiskNeutralizeLabel) based on factor values available at day t close.
+  User will train a model to predict the 10-trading-session forward return (`Ref($close, -10) / Ref($open, -1) - 1`, from day t+1 open to day t+10 close; cross-sectionally risk-neutralized during training via CSRiskNeutralizeLabel) based on factor values available at day t close.
   The factor is defined in the following parts:
   1. Name: The name of the factor.
   2. Description: The description of the factor.
@@ -97,7 +97,7 @@ qlib_factor_output_format: |-
               SZ000776      0.002459
 
 qlib_factor_simulator: |-
-  The factors will be evaluated in Qlib on rolling out-of-sample folds to predict the 2-trading-session forward return (`Ref($close, -2) / Ref($open, -1) - 1`, day t+1 open to day t+2 close; cross-sectionally risk-neutralized during training via `CSRiskNeutralizeLabel`) from features available at day t close.
+  The factors will be evaluated in Qlib on rolling out-of-sample folds to predict the 10-trading-session forward return (`Ref($close, -10) / Ref($open, -1) - 1`, day t+1 open to day t+10 close; cross-sectionally risk-neutralized during training via `CSRiskNeutralizeLabel`) from features available at day t close.
   1. Combine the candidate factors with the promoted SOTA factors and the 59-feature `Alpha158 Core` base (9 KBAR features plus 10 rolling price, trend, and volatility families — ROC, MA, STD, BETA, RSQR, RESI, MAX, MIN, QTLU, QTLD — over `[5, 10, 20, 30, 60]` sessions; excludes volume-derived, cross-sectional/market-relative, and non-OHLCV features).
   2. Train the downstream model (`LightGBM` by default, or the active promoted SOTA model if one exists) across rolling folds.
   3. Backtest net performance with `OverlappingTopkStrategy` across `topk` in `[20, 30]` and `hold_days` in `[5, 10]` (primary `topk=20, hold_days=5`, traded at next-session open with `open_cost=0.0005`, `close_cost=0.0010`), plus a `TopkDropoutStrategy` (`topk=20, n_drop=2`) execution reference.
@@ -160,13 +160,13 @@ qlib_factor_from_report_rich_style_description : |-
 qlib_factor_experiment_setting: |-
   | Dataset 📊 | Model 🤖    | Factors 🌟       | Data Split  🧮                                   |
   |---------|----------|---------------|-------------------------------------------------|
-  | CSI300 | LightGBM (9-seed rank average) or SOTA PyTorch NN (1 seed) | Alpha158 Core + candidate factors | S5: 3-year rolling window with 12 months of validation, a 2-session train/validation purge and a 2-session label horizon for fold boundaries. 19 contiguous test folds of up to 60 trading days (22 in the last fold), spanning 2022-03-01..2026-09-10. |
+  | CSI300 | LightGBM (9-seed rank average) or SOTA PyTorch NN (1 seed) | Alpha158 Core + candidate factors | S5: 3-year rolling window with 12 months of validation, a 10-session train/validation purge and a 10-session label horizon for fold boundaries. 19 contiguous test folds of up to 60 trading days (22 in the last fold), spanning 2022-03-01..2026-09-10. |
 
   Alpha158 Core (Core_PriceVol) has 59 features: 9 KBAR features and 10 rolling price, trend, and volatility families (ROC, MA, STD, BETA, RSQR, RESI, MAX, MIN, QTLU, QTLD) over `[5, 10, 20, 30, 60]` sessions. The base excludes volume-derived indicators, cross-sectional and market-relative features, and non-OHLCV fields.
 
   LightGBM calibrates its boosting budget on smoothed validation Rank IC, then refits a fresh model on the full training-through-validation window before scoring each test fold.
 
-  Label & Strategy: 2-trading-session forward return `Ref($close, -2) / Ref($open, -1) - 1` (day t+1 open to day t+2 close; risk-neutralized in training via `CSRiskNeutralizeLabel`, raw label in evaluation); evaluate net performance with `OverlappingTopkStrategy` across `K in {20, 30}` and `H in {5, 10}` (primary `K=20, H=5`), trading at the next open (`open_cost=0.0005`, `close_cost=0.0010`), alongside a `TopkDropoutStrategy` (`K=20, n_drop=2`) reference.
+  Label & Strategy: 10-trading-session forward return `Ref($close, -10) / Ref($open, -1) - 1` (day t+1 open to day t+10 close; risk-neutralized in training via `CSRiskNeutralizeLabel`, raw label in evaluation); evaluate net performance with `OverlappingTopkStrategy` across `K in {20, 30}` and `H in {5, 10}` (primary `K=20, H=5`), trading at the next open (`open_cost=0.0005`, `close_cost=0.0010`), alongside a `TopkDropoutStrategy` (`K=20, n_drop=2`) reference.
 
 
 qlib_model_background: |-
@@ -233,7 +233,7 @@ qlib_model_simulator: |-
   Qlib is an AI-oriented quantitative investment platform that aims to realize the potential, empower research, and create value using AI technologies in quantitative investment, from exploring ideas to implementing productions. Qlib supports diverse machine learning modeling paradigms, including supervised learning, market dynamics modeling, and reinforcement learning (RL).
   User will use Qlib to automatically perform the following tasks:
   1. Generate a baseline factor table.
-  2. Train the model defined in your class Net to predict the 2-trading-session forward return (`Ref($close, -2) / Ref($open, -1) - 1`, day t+1 open to day t+2 close; risk-neutralized during training via CSRiskNeutralizeLabel) based on the factor values.
+  2. Train the model defined in your class Net to predict the 10-trading-session forward return (`Ref($close, -10) / Ref($open, -1) - 1`, day t+1 open to day t+10 close; risk-neutralized during training via CSRiskNeutralizeLabel) based on the factor values.
   3. Build a portfolio using `OverlappingTopkStrategy` (`topk=20`, `hold_days=5` primary; evaluated across `K in {20, 30}` and `H in {5, 10}`, traded at next-session open with 15 bps round-trip A-share opening auction costs: `open_cost=0.0005`, `close_cost=0.0010`).
   4. Evaluate the portfolio's performance, including metrics such as return, IC, max drawdown, and others.
   5. Iterate on growing the hypothesis to enable model improvements based on performance evaluations and feedback.
@@ -262,10 +262,10 @@ qlib_model_rich_style_description: |-
 qlib_model_experiment_setting: |-
   | Dataset 📊 | Model 🤖    | Factors 🌟       | Data Split  🧮                                   |
   |---------|----------|---------------|-------------------------------------------------|
-  | CSI300 | RDAgent-dev PyTorch NN (1 seed), LightGBM baseline (9-seed rank average) | Alpha158 Core with optional SOTA factors | S5: 3-year rolling window with 12 months of validation, a 2-session train/validation purge and a 2-session label horizon for fold boundaries. 19 contiguous test folds of up to 60 trading days (22 in the last fold), spanning 2022-03-01..2026-09-10. |
+  | CSI300 | RDAgent-dev PyTorch NN (1 seed), LightGBM baseline (9-seed rank average) | Alpha158 Core with optional SOTA factors | S5: 3-year rolling window with 12 months of validation, a 10-session train/validation purge and a 10-session label horizon for fold boundaries. 19 contiguous test folds of up to 60 trading days (22 in the last fold), spanning 2022-03-01..2026-09-10. |
 
   Alpha158 Core (Core_PriceVol) has 59 features: 9 KBAR features and 10 rolling price, trend, and volatility families (ROC, MA, STD, BETA, RSQR, RESI, MAX, MIN, QTLU, QTLD) over `[5, 10, 20, 30, 60]` sessions. The base excludes volume-derived indicators, cross-sectional and market-relative features, and non-OHLCV fields.
 
   LightGBM calibrates its boosting budget on smoothed validation Rank IC, then refits a fresh model on the full training-through-validation window before scoring each test fold.
 
-  Label & Strategy: 2-trading-session forward return `Ref($close, -2) / Ref($open, -1) - 1` (day t+1 open to day t+2 close; risk-neutralized in training via `CSRiskNeutralizeLabel`, raw label in evaluation); evaluate net performance with `OverlappingTopkStrategy` across `K in {20, 30}` and `H in {5, 10}` (primary `K=20, H=5`), trading at the next open (`open_cost=0.0005`, `close_cost=0.0010`), alongside a `TopkDropoutStrategy` (`K=20, n_drop=2`) reference.
+  Label & Strategy: 10-trading-session forward return `Ref($close, -10) / Ref($open, -1) - 1` (day t+1 open to day t+10 close; risk-neutralized in training via `CSRiskNeutralizeLabel`, raw label in evaluation); evaluate net performance with `OverlappingTopkStrategy` across `K in {20, 30}` and `H in {5, 10}` (primary `K=20, H=5`), trading at the next open (`open_cost=0.0005`, `close_cost=0.0010`), alongside a `TopkDropoutStrategy` (`K=20, n_drop=2`) reference.

@@ -9,7 +9,7 @@ _DATE_FIELDS = ("test_start", "test_end")
 _INTEGER_FIELDS = ("step_trading_days", "window_years", "valid_months", "purge_trading_days", "label_horizon")
 SCHEDULE_FIELDS = (*_DATE_FIELDS, *_INTEGER_FIELDS)
 PROMPT_SETTINGS = ("qlib_factor_experiment_setting", "qlib_model_experiment_setting")
-PRICE_LABEL_HORIZON = 2
+PRICE_LABEL_HORIZON = 10
 
 
 def iso_day(value, field: str) -> str:
