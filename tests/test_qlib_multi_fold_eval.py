@@ -1046,3 +1046,62 @@ def test_prefix_mismatch_automatically_falls_back_to_native_calibration(monkeypa
     monkeypatch.setattr(lgbm, "_calibration_candidates", spy)
     assert lgbm.calibrate(model, dataset, options) == (native, True)
     assert [call.kwargs["use_prefix"] for call in spy.call_args_list] == ([True, False] if late_mismatch else [True])
+
+
+@pytest.mark.parametrize("hold_days", [[], [0], [-5], [5, 5], [5.0], [True], "5"])
+def test_invalid_eval_hold_days(hold_days):
+    with pytest.raises(ValueError, match="eval_hold_days"):
+        multi._parse_eval_hold_days({"eval_hold_days": hold_days})
+
+
+@pytest.mark.parametrize("ref", ["bad", {"topk": 0, "n_drop": 2}, {"topk": 20, "n_drop": -1}, {"topk": True}])
+def test_invalid_topk_dropout_reference(ref):
+    with pytest.raises(ValueError, match="topk_dropout_reference"):
+        multi._parse_topk_dropout_reference({"topk_dropout_reference": ref})
+
+
+def test_overlapping_portfolio_grid_and_topk_dropout_reference(monkeypatch):
+    dates = pd.date_range("2026-01-05", periods=4)
+    primary_rep = pd.DataFrame({"return": [0.02, 0.01, 0.015, 0.005], "bench": 0.005, "cost": 0.001}, index=dates)
+    alt_reps = {
+        ("OverlappingTopkStrategy", 20, 10): pd.DataFrame({"return": [0.018, 0.012, 0.014, 0.006], "bench": 0.005, "cost": 0.0005}, index=dates),
+        ("OverlappingTopkStrategy", 30, 5): pd.DataFrame({"return": [0.016, 0.011, 0.013, 0.007], "bench": 0.005, "cost": 0.001}, index=dates),
+        ("OverlappingTopkStrategy", 30, 10): pd.DataFrame({"return": [0.015, 0.010, 0.012, 0.008], "bench": 0.005, "cost": 0.0005}, index=dates),
+        ("HistoricalTopkDropoutStrategy", 20, None): pd.DataFrame({"return": [0.025, -0.005, 0.010, 0.005], "bench": 0.005, "cost": 0.001}, index=dates),
+    }
+    calls = []
+
+    def fake_backtest(*, strategy, executor, **backtest_kwargs):
+        cls = strategy["class"]
+        k = strategy["kwargs"]["topk"]
+        h = strategy["kwargs"].get("hold_days")
+        calls.append((cls, k, h))
+        return {"1day": (alt_reps[(cls, k, h)], None)}, None
+
+    monkeypatch.setattr(multi, "backtest", fake_backtest)
+    record = SimpleNamespace(
+        strategy_config={
+            "class": "OverlappingTopkStrategy",
+            "module_path": "rdagent.scenarios.qlib.experiment.overlapping_strategy",
+            "kwargs": {"topk": 20, "hold_days": 5, "forbid_all_trade_at_limit": False},
+        },
+        executor_config={"class": "SimulatorExecutor", "kwargs": {"time_per_step": "day"}},
+        backtest_config={"start_time": "2026-01-05", "end_time": "2026-01-08"},
+    )
+    scores = pd.DataFrame({"score": [1.0]})
+    grid, by_k = multi._overlapping_portfolio_grid(record, [20, 30], [5, 10], scores, primary_rep)
+    assert set(grid.keys()) == {"k20_h5", "k20_h10", "k30_h5", "k30_h10"}
+    assert calls == [
+        ("OverlappingTopkStrategy", 20, 10),
+        ("OverlappingTopkStrategy", 30, 5),
+        ("OverlappingTopkStrategy", 30, 10),
+    ]
+    assert grid["k20_h5"] == multi._portfolio_metrics(primary_rep)
+    assert by_k == {"20": grid["k20_h5"], "30": grid["k30_h5"]}
+    mean_metrics = multi._mean_portfolio_metrics(list(grid.values()))
+    assert mean_metrics["information_ratio_with_cost"] == pytest.approx(
+        np.mean([v["information_ratio_with_cost"] for v in grid.values()])
+    )
+    ref = multi._topk_dropout_reference(record, {"topk": 20, "n_drop": 2}, scores)
+    assert ref == multi._portfolio_metrics(alt_reps[("HistoricalTopkDropoutStrategy", 20, None)])
+

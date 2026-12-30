@@ -234,10 +234,14 @@ def _experiment_evidence(exp: Experiment | None) -> dict:
         samples["labels"] = _sample_digest(labels)
         task = pd.read_pickle(artifacts / "task")
         strategies = [record.get("kwargs", {}).get("config", {}).get("strategy", {}) for record in task["record"]]
-        topks = [s.get("kwargs", {}).get("topk") for s in strategies if s.get("class") == "TopkDropoutStrategy"]
+        supported_classes = {"TopkDropoutStrategy", "HistoricalTopkDropoutStrategy", "OverlappingTopkStrategy"}
+        matched = [s for s in strategies if s.get("class") in supported_classes]
+        topks = [s.get("kwargs", {}).get("topk") for s in matched]
         if len(topks) != 1 or type(topks[0]) is not int or topks[0] <= 0:
-            raise ValueError("No supported TopkDropoutStrategy topk")
+            raise ValueError("No supported portfolio strategy topk")
         topk = topks[0]
+        if matched[0].get("class") == "OverlappingTopkStrategy":
+            samples["hold_days"] = matched[0].get("kwargs", {}).get("hold_days", 5)
         tail = _topk_label_diagnostic(scores, labels, topk)
         evidence["topk_labels"] = {
             "topk": topk,
@@ -252,19 +256,85 @@ def _experiment_evidence(exp: Experiment | None) -> dict:
     return evidence
 
 
+def _daily_net_excess(exp: Experiment | None) -> pd.Series | None:
+    if exp is None:
+        return None
+    workspace = getattr(exp, "experiment_workspace", None)
+    path = getattr(workspace, "workspace_path", None)
+    if path is None:
+        return None
+    try:
+        report = pd.read_pickle(Path(path) / "ret.pkl").sort_index()
+        if not isinstance(report.index, pd.DatetimeIndex) or not report.index.is_unique or report.empty:
+            return None
+        if not np.isfinite(report[["return", "bench", "cost"]].to_numpy()).all():
+            return None
+        return report["return"] - report["bench"] - report["cost"]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, EOFError, pickle.UnpicklingError):
+        return None
+
+
+def _paired_comparison(
+    curr_daily: pd.Series | None,
+    sota_daily: pd.Series | None,
+    left: dict,
+    right: dict,
+) -> dict | None:
+    if not (isinstance(curr_daily, pd.Series) and isinstance(sota_daily, pd.Series)):
+        return None
+    if curr_daily.empty or not curr_daily.index.equals(sota_daily.index):
+        return None
+    delta = (curr_daily - sota_daily).to_numpy(dtype=float)
+    if not np.isfinite(delta).all():
+        return None
+    mean_d = float(np.mean(delta))
+    std_d = float(np.std(delta, ddof=1)) if len(delta) > 1 else 0.0
+    ann_delta = mean_d * 252.0
+    paired_ir = (mean_d / std_d * np.sqrt(252.0)) if std_d > 0 else None
+    paired_t = (mean_d / (std_d / np.sqrt(len(delta)))) if std_d > 0 else None
+    paired: dict[str, Any] = {
+        "aligned_days": int(len(delta)),
+        "ann_excess_delta": float(ann_delta) if np.isfinite(ann_delta) else None,
+        "paired_ir": float(paired_ir) if paired_ir is not None and np.isfinite(paired_ir) else None,
+        "paired_t_stat": float(paired_t) if paired_t is not None and np.isfinite(paired_t) else None,
+        "daily_win_rate": float(np.mean(delta > 0)),
+    }
+    curr_pf = (left.get("multi_fold") or {}).get("per_fold")
+    sota_pf = (right.get("multi_fold") or {}).get("per_fold")
+    if isinstance(curr_pf, dict) and isinstance(sota_pf, dict):
+        fold_deltas = []
+        for name, curr_m in curr_pf.items():
+            sota_m = sota_pf.get(name)
+            if not (isinstance(curr_m, dict) and isinstance(sota_m, dict)):
+                continue
+            cv = curr_m.get("ann_excess_return_with_cost")
+            sv = sota_m.get("ann_excess_return_with_cost")
+            if isinstance(cv, (int, float)) and isinstance(sv, (int, float)) and np.isfinite(cv) and np.isfinite(sv):
+                fold_deltas.append(float(cv - sv))
+        if fold_deltas:
+            paired["fold_wins"] = int(sum(d > 0 for d in fold_deltas))
+            paired["fold_count"] = int(len(fold_deltas))
+            paired["median_fold_ann_excess_delta"] = float(np.median(fold_deltas))
+    return paired
+
+
 def _comparison_evidence(current: Experiment, sota: Experiment | None) -> str:
     left, right = _experiment_evidence(current), _experiment_evidence(sota)
     left_samples, right_samples = left.get("_samples", {}), right.get("_samples", {})
+    optional_keys = {"multi_fold_spec", "hold_days"}
     aligned = {
         key: left_samples[key] == right_samples[key] if key in left_samples and key in right_samples else None
-        for key in ("benchmark_and_dates", "prediction_index", "labels", "topk", "multi_fold_spec")
-        if key != "multi_fold_spec" or key in left_samples or key in right_samples
+        for key in ("benchmark_and_dates", "prediction_index", "labels", "topk", "hold_days", "multi_fold_spec")
+        if key not in optional_keys or key in left_samples or key in right_samples
     }
-    payload = {
+    payload: dict[str, Any] = {
         "Current": {k: v for k, v in left.items() if k != "_samples"},
         "SOTA": {k: v for k, v in right.items() if k != "_samples"},
         "Aligned_samples": aligned,
     }
+    paired = _paired_comparison(_daily_net_excess(current), _daily_net_excess(sota), left, right)
+    if paired is not None:
+        payload["Paired_comparison"] = paired
     return (
         "\nArtifact diagnostics (null = unavailable; unequal samples are not controlled comparisons). "
         "Quarterly portfolio sums are sum(return - benchmark - cost), not compounded returns. "

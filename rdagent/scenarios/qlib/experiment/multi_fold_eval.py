@@ -111,6 +111,33 @@ def _parse_eval_topks(spec: dict) -> list[int] | None:
     return topks
 
 
+def _parse_eval_hold_days(spec: dict) -> list[int] | None:
+    hold_days = spec.get("eval_hold_days")
+    if hold_days is not None and (
+        not isinstance(hold_days, list)
+        or not hold_days
+        or any(type(h) is not int or h <= 0 for h in hold_days)
+        or len(set(hold_days)) != len(hold_days)
+    ):
+        raise ValueError("multi_fold.eval_hold_days must be a non-empty list of distinct positive integers")
+    return hold_days
+
+
+def _parse_topk_dropout_reference(spec: dict) -> dict | None:
+    ref = spec.get("topk_dropout_reference")
+    if ref is None or ref is False:
+        return None
+    if ref is True:
+        return {"topk": 20, "n_drop": 2}
+    if not isinstance(ref, dict):
+        raise ValueError("multi_fold.topk_dropout_reference must be a mapping or boolean")
+    topk = ref.get("topk", 20)
+    n_drop = ref.get("n_drop", 2)
+    if type(topk) is not int or topk <= 0 or type(n_drop) is not int or n_drop <= 0:
+        raise ValueError("multi_fold.topk_dropout_reference topk and n_drop must be positive integers")
+    return {"topk": topk, "n_drop": n_drop}
+
+
 def _parse_two_stage(spec: dict) -> lightgbm_two_stage.TwoStageConfig:
     options = spec.get("two_stage", {})
     if not isinstance(options, dict):
@@ -363,6 +390,16 @@ def _summary(
     }
 
 
+def _mean_portfolio_metrics(entries: list[dict]) -> dict:
+    if not entries:
+        return {}
+    return {
+        key: _finite_number(np.mean([entry[key] for entry in entries]))
+        if all(entry[key] is not None for entry in entries) else None
+        for key in entries[0]
+    }
+
+
 def _portfolio_by_topk(record: PortAnaRecord, eval_topks: list[int], scores: pd.DataFrame, report: pd.DataFrame) -> dict:
     strategy = record.strategy_config
     primary = strategy["kwargs"]["topk"]
@@ -378,6 +415,62 @@ def _portfolio_by_topk(record: PortAnaRecord, eval_topks: list[int], scores: pd.
             )
             metrics[str(k)] = _portfolio_metrics(portfolios["1day"][0])
     return metrics
+
+
+def _overlapping_portfolio_grid(
+    record: PortAnaRecord,
+    eval_topks: list[int],
+    eval_hold_days: list[int],
+    scores: pd.DataFrame,
+    report: pd.DataFrame,
+) -> tuple[dict, dict]:
+    strategy = record.strategy_config
+    if strategy.get("class") != "OverlappingTopkStrategy":
+        raise ValueError("multi_fold.eval_hold_days requires OverlappingTopkStrategy")
+    primary_k = strategy["kwargs"]["topk"]
+    primary_h = strategy["kwargs"].get("hold_days", 5)
+    primary_metrics = _portfolio_metrics(report)
+    grid: dict[str, dict] = {}
+    by_primary_h: dict[str, dict] = {str(primary_k): primary_metrics}
+    for k in eval_topks:
+        for h in eval_hold_days:
+            key = f"k{k}_h{h}"
+            if k == primary_k and h == primary_h:
+                cell = primary_metrics
+            else:
+                alternate_strategy = deepcopy_basic_type(strategy)
+                alternate_strategy["kwargs"].update(topk=k, hold_days=h, signal=scores)
+                portfolios, _ = backtest(
+                    strategy=alternate_strategy,
+                    executor=deepcopy_basic_type(record.executor_config),
+                    **deepcopy_basic_type(record.backtest_config),
+                )
+                cell = _portfolio_metrics(portfolios["1day"][0])
+            grid[key] = cell
+            if h == primary_h:
+                by_primary_h[str(k)] = cell
+    return grid, by_primary_h
+
+
+def _topk_dropout_reference(record: PortAnaRecord, ref_spec: dict, scores: pd.DataFrame) -> dict:
+    strategy = record.strategy_config
+    forbid = bool(strategy.get("kwargs", {}).get("forbid_all_trade_at_limit", False))
+    ref_strategy = {
+        "class": "HistoricalTopkDropoutStrategy",
+        "module_path": "rdagent.scenarios.qlib.experiment.delisting",
+        "kwargs": {
+            "signal": scores,
+            "topk": ref_spec["topk"],
+            "n_drop": ref_spec["n_drop"],
+            "forbid_all_trade_at_limit": forbid,
+        },
+    }
+    portfolios, _ = backtest(
+        strategy=ref_strategy,
+        executor=deepcopy_basic_type(record.executor_config),
+        **deepcopy_basic_type(record.backtest_config),
+    )
+    return _portfolio_metrics(portfolios["1day"][0])
 
 
 def _dynamic_factor_names(loader, raw: pd.DataFrame) -> list:
@@ -430,7 +523,10 @@ def evaluate(config_path: str):
     sys_config(config, config_path)
     spec = config.get("multi_fold")
     fold_spec, seeds = _parse_multi_fold(spec)
-    eval_topks, two_stage = _parse_eval_topks(spec), _parse_two_stage(spec)
+    eval_topks = _parse_eval_topks(spec)
+    eval_hold_days = _parse_eval_hold_days(spec)
+    topk_dropout_ref = _parse_topk_dropout_reference(spec)
+    two_stage = _parse_two_stage(spec)
     _init_qlib(config)
     if isinstance(fold_spec, dict):
         calendar = D.calendar(freq="day")
@@ -552,27 +648,43 @@ def evaluate(config_path: str):
                 if isinstance(instance, PortAnaRecord):
                     portfolios.close()
                     portfolio_record = instance
-                    if (
-                        eval_topks is not None and type(instance) is LimitExpressionPortAnaRecord
-                        and isinstance(instance.strategy_config, dict)
-                        and any(k != instance.strategy_config.get("kwargs", {}).get("topk") for k in eval_topks)
-                    ):
-                        portfolios.enter_context(instance.reuse_exchange())
+                    if type(instance) is LimitExpressionPortAnaRecord and isinstance(instance.strategy_config, dict):
+                        strat_kwargs = instance.strategy_config.get("kwargs", {})
+                        primary_k = strat_kwargs.get("topk")
+                        primary_h = strat_kwargs.get("hold_days")
+                        needs_extra = (
+                            (eval_topks is not None and any(k != primary_k for k in eval_topks))
+                            or (eval_hold_days is not None and any(h != primary_h for h in eval_hold_days))
+                            or topk_dropout_ref is not None
+                        )
+                        if needs_extra:
+                            portfolios.enter_context(instance.reuse_exchange())
                 instance.generate()
 
         report = recorder.load_object(_PORTFOLIO_REPORT)
         summary = _summary(folds, seeds, scores, labels, residuals, report)
-        if eval_topks is not None:
+        if eval_hold_days is not None or eval_topks is not None or topk_dropout_ref is not None:
             if portfolio_record is None:
-                raise ValueError("multi_fold.eval_topks requires a portfolio analysis record")
+                raise ValueError("multi_fold portfolio diagnostics require a portfolio analysis record")
+        if eval_hold_days is not None:
+            grid_topks = eval_topks or [portfolio_record.strategy_config["kwargs"]["topk"]]
+            grid, by_topk = _overlapping_portfolio_grid(portfolio_record, grid_topks, eval_hold_days, predictions, report)
+            summary["overall"]["overlapping_portfolio"] = grid
+            summary["overall"]["overlapping_mean"] = _mean_portfolio_metrics(list(grid.values()))
+            if eval_topks is not None:
+                summary["overall"]["portfolio_by_topk"] = by_topk
+                if {"20", "30"} <= by_topk.keys():
+                    summary["overall"]["k20_30_mean"] = _mean_portfolio_metrics([by_topk["20"], by_topk["30"]])
+        elif eval_topks is not None:
             by_topk = _portfolio_by_topk(portfolio_record, eval_topks, predictions, report)
             summary["overall"]["portfolio_by_topk"] = by_topk
             if {"20", "30"} <= by_topk.keys():
-                summary["overall"]["k20_30_mean"] = {
-                    key: _finite_number(np.mean([by_topk["20"][key], by_topk["30"][key]]))
-                    if by_topk["20"][key] is not None and by_topk["30"][key] is not None else None
-                    for key in by_topk["20"]
-                }
+                summary["overall"]["k20_30_mean"] = _mean_portfolio_metrics([by_topk["20"], by_topk["30"]])
+        if topk_dropout_ref is not None:
+            summary["overall"]["topk_dropout_reference"] = {
+                **topk_dropout_ref,
+                **_topk_dropout_reference(portfolio_record, topk_dropout_ref, predictions),
+            }
         if rounds:
             summary["overall"]["lgbm_two_stage"] = {
                 "median_num_boost_round": median(rounds),

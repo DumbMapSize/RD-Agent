@@ -310,8 +310,9 @@ model_experiment_output_format: |-
 
 quant_promotion_policy: |-
   Base promotion on the supplied current-vs-SOTA comparison. Check that the evaluation samples and training and prediction evidence support the comparison.
-  Weigh aggregate multi-fold net information ratio and net annualized excess return consistently across K=20 and K=30 using `portfolio_by_topk` and `k20_30_mean`. Verify stock-selection utility using cross-sectional Rank IC and Resid Rank IC (Rank IC against risk-neutralized labels).
-  Use `annual`, `fold_summary`, `per_fold`, and `factor_diagnostics` when present to diagnose the hypothesis and reject severe regime losses or major drawdown deterioration. Do not require every fold or every metric to improve simultaneously.
+  Use `overlapping_mean` and `overlapping_portfolio` (net information ratio and net annualized excess return across K=20/30 and H=5/10) as the primary portfolio criterion when present, falling back to `k20_30_mean` and `portfolio_by_topk` otherwise. Confirm improvements with `Paired_comparison` (paired daily delta, paired IR/t-stat, and fold wins) and cross-sectional Rank IC / Resid Rank IC.
+  Treat `topk_dropout_reference` strictly as an execution/turnover sanity check, not as a promotion veto.
+  Use `annual`, `fold_summary`, `per_fold`, and `factor_diagnostics` when present to diagnose the hypothesis and reject severe regime losses or major drawdown deterioration. Do not require every fold or every metric to improve simultaneously; if primary net IR is effectively flat within noise while Resid Rank IC improves and max drawdown narrows materially with stronger recent-year stability, weigh the risk-adjusted gain without sacrificing substantial net IR solely for lower drawdown.
   Preserve useful ideas in hypothesis feedback when the tested configuration does not merit promotion.
 
 factor_feedback_generation:

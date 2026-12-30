@@ -242,3 +242,41 @@ def test_evidence_only_enters_fin_quant_and_does_not_add_llm_calls(monkeypatch, 
     route = "factor_feedback_generation.system" if action == "factor" else "model_feedback_generation.user"
     policy = contexts[f"scenarios.qlib.prompts:{route}"].get("promotion_policy")
     assert bool(policy) is quant
+
+
+def test_overlapping_strategy_evidence_and_paired_comparison(tmp_path):
+    curr, curr_art = _experiment(tmp_path / "curr", topk=20)
+    sota, sota_art = _experiment(tmp_path / "sota", topk=20)
+    for art, hold_days in ((curr_art, 5), (sota_art, 5)):
+        task = {"record": [{"kwargs": {"config": {"strategy": {
+            "class": "OverlappingTopkStrategy", "kwargs": {"topk": 20, "hold_days": hold_days},
+        }}}}]}
+        pd.to_pickle(task, art / "task")
+
+    # Make current outperform SOTA by +0.01 on days 0 & 1 and -0.005 on day 2
+    dates = pd.to_datetime(["2026-03-30", "2026-03-31", "2026-04-01"])
+    curr_rep = pd.DataFrame({"return": [.03, .04, -.015], "bench": [.01, .01, 0], "cost": .001}, index=dates)
+    curr_rep.to_pickle(tmp_path / "curr/ret.pkl")
+    curr_rep.to_pickle(curr_art / "portfolio_analysis/report_normal_1day.pkl")
+
+    curr_mf = {"folds": [], "seeds": [42], "overall": {}, "per_fold": {
+        "F1": {"ann_excess_return_with_cost": 0.20}, "F2": {"ann_excess_return_with_cost": 0.05},
+    }}
+    sota_mf = {"folds": [], "seeds": [42], "overall": {}, "per_fold": {
+        "F1": {"ann_excess_return_with_cost": 0.10}, "F2": {"ann_excess_return_with_cost": 0.08},
+    }}
+    (curr_art / "multi_fold_summary.json").write_text(json.dumps(curr_mf))
+    (sota_art / "multi_fold_summary.json").write_text(json.dumps(sota_mf))
+
+    payload = json.loads(module._comparison_evidence(curr, sota).splitlines()[-1])
+    assert payload["Aligned_samples"]["topk"] is True
+    assert payload["Aligned_samples"]["hold_days"] is True
+    paired = payload["Paired_comparison"]
+    assert paired["aligned_days"] == 3
+    assert paired["ann_excess_delta"] == pytest.approx(np.mean([0.01, 0.01, -0.005]) * 252)
+    assert paired["daily_win_rate"] == pytest.approx(2 / 3)
+    assert paired["paired_ir"] > 0 and paired["paired_t_stat"] > 0
+    assert paired["fold_wins"] == 1 and paired["fold_count"] == 2
+    assert paired["median_fold_ann_excess_delta"] == pytest.approx(0.035)
+    assert "_daily_net_excess" not in payload["Current"]
+

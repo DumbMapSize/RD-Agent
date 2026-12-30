@@ -48,12 +48,12 @@ data_handler_config: &data_handler_config
 
 port_analysis_config: &port_analysis_config
     strategy:
-        class: TopkDropoutStrategy
-        module_path: qlib.contrib.strategy
+        class: OverlappingTopkStrategy
+        module_path: rdagent.scenarios.qlib.experiment.overlapping_strategy
         kwargs:
             signal: <PRED>
             topk: 20
-            n_drop: 2
+            hold_days: 5
             forbid_all_trade_at_limit: false
     backtest:
         start_time: 2022-03-02
@@ -82,6 +82,10 @@ multi_fold:
     seeds: [42]
     blend: rank_avg
     eval_topks: [20, 30]
+    eval_hold_days: [5, 10]
+    topk_dropout_reference:
+        topk: 20
+        n_drop: 2
 
 task:
     model:

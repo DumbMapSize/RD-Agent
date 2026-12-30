@@ -100,7 +100,7 @@ qlib_factor_simulator: |-
   The factors will be evaluated in Qlib on rolling out-of-sample folds to predict the 2-trading-session forward return (`Ref($close, -2) / Ref($open, -1) - 1`, day t+1 open to day t+2 close; cross-sectionally risk-neutralized during training via `CSRiskNeutralizeLabel`) from features available at day t close.
   1. Combine the candidate factors with the promoted SOTA factors and the 59-feature `Alpha158 Core` base (9 KBAR features plus 10 rolling price, trend, and volatility families — ROC, MA, STD, BETA, RSQR, RESI, MAX, MIN, QTLU, QTLD — over `[5, 10, 20, 30, 60]` sessions; excludes volume-derived, cross-sectional/market-relative, and non-OHLCV features).
   2. Train the downstream model (`LightGBM` by default, or the active promoted SOTA model if one exists) across rolling folds.
-  3. Backtest net performance with `TopkDropoutStrategy` at both `topk=20` and `topk=30` (`n_drop=2`, traded at next-session open with `open_cost=0.0005`, `close_cost=0.0010`).
+  3. Backtest net performance with `OverlappingTopkStrategy` across `topk` in `[20, 30]` and `hold_days` in `[5, 10]` (primary `topk=20, hold_days=5`, traded at next-session open with `open_cost=0.0005`, `close_cost=0.0010`), plus a `TopkDropoutStrategy` (`topk=20, n_drop=2`) execution reference.
 
 qlib_factor_rich_style_description : |-
   ### R&D Agent-Qlib: Automated Quantitative Trading & Iterative Factors Evolution Demo
@@ -166,7 +166,7 @@ qlib_factor_experiment_setting: |-
 
   LightGBM calibrates its boosting budget on smoothed validation Rank IC, then refits a fresh model on the full training-through-validation window before scoring each test fold.
 
-  Label & Strategy: 2-trading-session forward return `Ref($close, -2) / Ref($open, -1) - 1` (day t+1 open to day t+2 close; risk-neutralized in training via `CSRiskNeutralizeLabel`, raw label in evaluation); evaluate net performance with `TopkDropoutStrategy` at both Top20 and Top30 with `n_drop=2`, trading at the next open (`open_cost=0.0005`, `close_cost=0.0010`).
+  Label & Strategy: 2-trading-session forward return `Ref($close, -2) / Ref($open, -1) - 1` (day t+1 open to day t+2 close; risk-neutralized in training via `CSRiskNeutralizeLabel`, raw label in evaluation); evaluate net performance with `OverlappingTopkStrategy` across `K in {20, 30}` and `H in {5, 10}` (primary `K=20, H=5`), trading at the next open (`open_cost=0.0005`, `close_cost=0.0010`), alongside a `TopkDropoutStrategy` (`K=20, n_drop=2`) reference.
 
 
 qlib_model_background: |-
@@ -234,7 +234,7 @@ qlib_model_simulator: |-
   User will use Qlib to automatically perform the following tasks:
   1. Generate a baseline factor table.
   2. Train the model defined in your class Net to predict the 2-trading-session forward return (`Ref($close, -2) / Ref($open, -1) - 1`, day t+1 open to day t+2 close; risk-neutralized during training via CSRiskNeutralizeLabel) based on the factor values.
-  3. Build a portfolio using TopkDropoutStrategy (`topk=20`, `n_drop=2`, traded at next-session open with 15 bps round-trip A-share opening auction costs: `open_cost=0.0005`, `close_cost=0.0010`).
+  3. Build a portfolio using `OverlappingTopkStrategy` (`topk=20`, `hold_days=5` primary; evaluated across `K in {20, 30}` and `H in {5, 10}`, traded at next-session open with 15 bps round-trip A-share opening auction costs: `open_cost=0.0005`, `close_cost=0.0010`).
   4. Evaluate the portfolio's performance, including metrics such as return, IC, max drawdown, and others.
   5. Iterate on growing the hypothesis to enable model improvements based on performance evaluations and feedback.
 
@@ -268,4 +268,4 @@ qlib_model_experiment_setting: |-
 
   LightGBM calibrates its boosting budget on smoothed validation Rank IC, then refits a fresh model on the full training-through-validation window before scoring each test fold.
 
-  Label & Strategy: 2-trading-session forward return `Ref($close, -2) / Ref($open, -1) - 1` (day t+1 open to day t+2 close; risk-neutralized in training via `CSRiskNeutralizeLabel`, raw label in evaluation); evaluate net performance with `TopkDropoutStrategy` at both Top20 and Top30 with `n_drop=2`, trading at the next open (`open_cost=0.0005`, `close_cost=0.0010`).
+  Label & Strategy: 2-trading-session forward return `Ref($close, -2) / Ref($open, -1) - 1` (day t+1 open to day t+2 close; risk-neutralized in training via `CSRiskNeutralizeLabel`, raw label in evaluation); evaluate net performance with `OverlappingTopkStrategy` across `K in {20, 30}` and `H in {5, 10}` (primary `K=20, H=5`), trading at the next open (`open_cost=0.0005`, `close_cost=0.0010`), alongside a `TopkDropoutStrategy` (`K=20, n_drop=2`) reference.

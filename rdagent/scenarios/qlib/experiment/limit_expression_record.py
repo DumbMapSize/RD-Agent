@@ -62,10 +62,13 @@ class LimitExpressionPortAnaRecord(PortAnaRecord):
         original_kwargs = config.get("exchange_kwargs")
         kwargs = {} if original_kwargs is None else original_kwargs
         strategy, executor = self.strategy_config, self.executor_config
+        supported_strategies = {
+            ("HistoricalTopkDropoutStrategy", "rdagent.scenarios.qlib.experiment.delisting"),
+            ("OverlappingTopkStrategy", "rdagent.scenarios.qlib.experiment.overlapping_strategy"),
+        }
         if (
             not isinstance(strategy, dict)
-            or (strategy.get("class"), strategy.get("module_path"))
-            != ("HistoricalTopkDropoutStrategy", "rdagent.scenarios.qlib.experiment.delisting")
+            or (strategy.get("class"), strategy.get("module_path")) not in supported_strategies
             or (executor.get("class"), executor.get("module_path"))
             != ("SimulatorExecutor", "qlib.backtest.executor")
             or executor["kwargs"].get("time_per_step") != "day"

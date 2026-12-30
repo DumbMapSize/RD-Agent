@@ -67,9 +67,14 @@ def test_templates_use_uniform_per_instrument_limit_expression(monkeypatch, rela
     assert exchange_kwargs["open_cost"] == 0.0005
     assert exchange_kwargs["close_cost"] == 0.0010
     assert exchange_kwargs["min_cost"] == 5
+    assert port_config["strategy"]["class"] == "OverlappingTopkStrategy"
+    assert port_config["strategy"]["module_path"] == "rdagent.scenarios.qlib.experiment.overlapping_strategy"
     assert port_config["strategy"]["kwargs"] == {
-        "signal": "<PRED>", "topk": 20, "n_drop": 2, "forbid_all_trade_at_limit": False,
+        "signal": "<PRED>", "topk": 20, "hold_days": 5, "forbid_all_trade_at_limit": False,
     }
+    assert config["multi_fold"]["eval_topks"] == [20, 30]
+    assert config["multi_fold"]["eval_hold_days"] == [5, 10]
+    assert config["multi_fold"]["topk_dropout_reference"] == {"topk": 20, "n_drop": 2}
     assert record["module_path"] == "rdagent.scenarios.qlib.experiment.limit_expression_record"
 
 
@@ -87,15 +92,29 @@ def test_normalizer_registers_opening_operator_for_workers(monkeypatch, containe
     assert C.custom_ops == [{"class": "OpeningLimit", "module_path": OpeningLimit.__module__}]
 
 
-def test_daily_topk_exchange_reuses_quotes_and_keeps_run_local_state(monkeypatch):
+@pytest.mark.parametrize(
+    ("strategy_cls", "strategy_mod", "strategy_kwargs"),
+    [
+        ("TopkDropoutStrategy", "qlib.contrib.strategy", {"topk": 20, "n_drop": 2, "signal": "<PRED>"}),
+        (
+            "OverlappingTopkStrategy",
+            "rdagent.scenarios.qlib.experiment.overlapping_strategy",
+            {"topk": 20, "hold_days": 5, "signal": "<PRED>"},
+        ),
+    ],
+)
+def test_daily_topk_exchange_reuses_quotes_and_keeps_run_local_state(
+    monkeypatch, strategy_cls: str, strategy_mod: str, strategy_kwargs: dict,
+):
     dates = pd.date_range("2026-01-05", periods=2)
     index = pd.MultiIndex.from_product([["SH600000"], dates], names=["instrument", "datetime"])
     fetch = Mock(side_effect=lambda codes, fields, *args, **kwargs: pd.DataFrame(1.0, index=index, columns=fields))
     monkeypatch.setattr(exchange, "D", Mock(features=fetch))
+    monkeypatch.setitem(exchange.C._config, "trade_unit", 100)
     record = limit_expression_record.LimitExpressionPortAnaRecord(Mock(), config={
         "strategy": {
-            "class": "TopkDropoutStrategy", "module_path": "qlib.contrib.strategy",
-            "kwargs": {"topk": 20, "n_drop": 2, "signal": "<PRED>"},
+            "class": strategy_cls, "module_path": strategy_mod,
+            "kwargs": strategy_kwargs,
         },
         "backtest": {
             "start_time": "2026-01-05", "end_time": "2026-01-06",
