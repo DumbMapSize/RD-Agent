@@ -459,3 +459,61 @@ def test_staged_margin_mismatch_blocks_publication(source_bundle, monkeypatch, a
     with pytest.raises(RuntimeError, match="(?i)margin"):
         utils.generate_data_folder_from_qlib()
     assert not full.exists() and not debug.exists()
+
+
+def add_optional_panel(bundle, key, generation="g1", value=1.5):
+    import hashlib
+    import json
+
+    generate, root, _, _, pv = bundle
+    panel_name, cols = generate.OPTIONAL_PANELS[key]
+    index = generate.equities(pv.index)
+    raw = pd.DataFrame({c: value for c in cols}, index=index, dtype="float32")
+    path = root / f"panels/{panel_name}.parquet"
+    raw.to_parquet(path)
+    schema = dict(
+        schema_version=1, generation=generation, status="passed", rows=len(raw),
+        sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+    audit = dict(schema_version=1, generation=generation, status="passed", rows=len(raw))
+    (root / f"metadata/{key}_schema.json").write_text(json.dumps(schema))
+    (root / f"metadata/{key}_audit.json").write_text(json.dumps(audit))
+    return raw
+
+
+def test_moneyflow_and_fundamental_publish_description_and_cache_digest(source_bundle, monkeypatch):
+    from rdagent.components.coder.factor_coder.factor import source_bundle_digest
+
+    generate, root, full, debug, pv = source_bundle
+    mf_raw = add_optional_panel(source_bundle, "moneyflow", generation="mf1", value=2.5)
+    fn_raw = add_optional_panel(source_bundle, "fundamental", generation="fn1", value=0.25)
+
+    def run(local_path, **kwargs):
+        generate.generate(local_path)
+        return SimpleNamespace(exit_code=0)
+
+    monkeypatch.setattr(utils, "QlibCondaEnv", lambda conf: SimpleNamespace(prepare=lambda: None, run=run))
+    utils.generate_data_folder_from_qlib()
+
+    for folder in (full, debug):
+        keys = generate.equities(pd.read_hdf(folder / "daily_pv.h5").index)
+        pd.testing.assert_frame_equal(pd.read_hdf(folder / "daily_moneyflow.h5"), mf_raw.loc[keys], check_exact=True)
+        pd.testing.assert_frame_equal(pd.read_hdf(folder / "daily_fundamental.h5"), fn_raw.loc[keys], check_exact=True)
+        for path in folder.glob("*.h5"):
+            with pd.HDFStore(path, mode="r") as store:
+                attrs = store.get_storer("data").attrs
+                assert attrs.moneyflow_generation == "mf1"
+                assert attrs.fundamental_generation == "fn1"
+
+    digest_before = source_bundle_digest(full)
+    # Changing generation must invalidate source_bundle_digest even if values match
+    add_optional_panel(source_bundle, "moneyflow", generation="mf2", value=2.5)
+    utils.generate_data_folder_from_qlib()
+    assert source_bundle_digest(full) != digest_before
+
+    # Schema description uses header-only fast path without full read_hdf
+    monkeypatch.setattr(pd, "read_hdf", lambda *a, **k: pytest.fail("unexpected full read"))
+    description = utils.get_data_folder_intro()
+    assert all(f"{c}: float32" in description for c in generate.MONEYFLOW)
+    assert all(f"{c}: float32" in description for c in generate.FUNDAMENTAL)
+    assert "daily_moneyflow.h5" in description and "daily_fundamental.h5" in description

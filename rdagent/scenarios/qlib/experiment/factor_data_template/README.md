@@ -48,6 +48,31 @@ disclosed before T opens. Do not add another `shift(1)` for disclosure lag. Date
 2010-04-01 and non-margin equities are NaN. Avoid blanket `fillna(0)`. Coverage jumps
 after the 2019-08 expansion.
 
+**daily_moneyflow.h5** has nine float32 columns in CNY, available post-close on trade
+date T (no extra disclosure lag). Eight non-negative order-size tier amounts split buy
+and sell turnover into small (`$mf_buy_sm`, `$mf_sell_sm`), medium (`$mf_buy_md`,
+`$mf_sell_md`), large (`$mf_buy_lg`, `$mf_sell_lg`), and extra-large (`$mf_buy_elg`,
+`$mf_sell_elg`); `$mf_net_active` is signed active-buy minus active-sell net inflow.
+Use `$mf_net_active` for active net flow rather than `sum(buy_*) - sum(sell_*)` (which
+is identically zero on SZ and post-2019 SH, and ~0.8% noisy on SH in 2016-02..2019-01).
+Fixed order-size thresholds drift across years; normalize tier amounts by turnover or
+market cap and compare cross-sectionally. Dates before 2010-03-31 and halted days are
+NaN; early 2010-2011 rows may have NaN `$mf_net_active`.
+
+**daily_fundamental.h5** has thirteen float32 columns, strictly point-in-time aligned
+to `trade_date >= effective_ann_date` (as-first-reported, no restatement lookahead).
+All ratios and growth rates are decimals (e.g. `0.15` = 15%, not percent) and free of
+YTD cumulative sawtooth: `$roe_ttm`, `$q_roe`, `$q_gross_margin`, `$ocf_to_rev_ttm`,
+`$accrual_ratio`, `$q_profit_yoy`, `$q_sales_yoy`, `$debt_to_assets`. Financials have
+NaN `$q_gross_margin`, and negative-equity stocks have NaN `$roe_ttm`. Four pre-report
+columns (`$pre_report_ep` using PIT implied-TTM net profit over total market cap,
+`$forecast_yoy_mid`, `$forecast_yoy_spread`, and signed directional `$forecast_type` in
+`[-4, +4]`, positive for upward/turnaround and negative for downward/loss) are populated
+only during active pre-report windows and reset to NaN when the corresponding formal
+report is disclosed; do not blanket `fillna(0)`. `$days_since_report` counts trading
+days elapsed since the latest formal or pre-report disclosure (0 on the first trading
+day at or after announcement).
+
 ## Output
 
 Write one numeric column on the full PV index with `df.to_hdf("result.h5", key="data")`.

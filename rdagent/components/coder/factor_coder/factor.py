@@ -167,14 +167,24 @@ def _locked_execution(execute):
 
 
 def margin_bundle_metadata(folder: Path) -> dict:
-    path = folder / "daily_margin.h5"
-    if not path.is_file():
-        return {}
-    with pd.HDFStore(path, mode="r") as store:
-        attrs = store.get_storer("data").attrs
-        lag = getattr(attrs, "margin_disclosure_lag", None)
-        return {"margin_generation": getattr(attrs, "margin_generation", None),
-                "margin_disclosure_lag": int(lag) if lag is not None else None}
+    meta = {}
+    margin_path = folder / "daily_margin.h5"
+    if margin_path.is_file():
+        with pd.HDFStore(margin_path, mode="r") as store:
+            attrs = store.get_storer("data").attrs
+            lag = getattr(attrs, "margin_disclosure_lag", None)
+            meta["margin_generation"] = getattr(attrs, "margin_generation", None)
+            meta["margin_disclosure_lag"] = int(lag) if lag is not None else None
+    for filename, attr in (
+        ("daily_moneyflow.h5", "moneyflow_generation"),
+        ("daily_fundamental.h5", "fundamental_generation"),
+    ):
+        path = folder / filename
+        if path.is_file():
+            with pd.HDFStore(path, mode="r") as store:
+                attrs = store.get_storer("data").attrs
+                meta[attr] = getattr(attrs, attr, None)
+    return meta
 
 
 def source_bundle_digest(folder: Path) -> str:
@@ -251,7 +261,15 @@ class FactorFBWorkspace(FBWorkspace):
         with FileLock(self.workspace_path / "execution.lock"):
             if self.target_task.version == 1:
                 source_data_path = factor_source_dir(data_type)
-                owned = {"daily_pv.h5", "daily_basic.h5", "daily_industry.h5", "daily_margin.h5", "README.md"}
+                owned = {
+                    "daily_pv.h5",
+                    "daily_basic.h5",
+                    "daily_industry.h5",
+                    "daily_margin.h5",
+                    "daily_moneyflow.h5",
+                    "daily_fundamental.h5",
+                    "README.md",
+                }
                 owned.update(getattr(self, "_linked_sources", ()))
                 for name in owned:
                     link = self.workspace_path / name

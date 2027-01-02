@@ -17,9 +17,24 @@ INDUSTRY = {"industry_code": "object", "industry_name": "object", "industry_id":
 MARGIN = ["$rz_balance", "$rz_buy", "$rz_repay", "$rz_net_buy", "$rq_volume", "$rq_balance",
           "$rq_sell", "$rq_repay", "$rzrq_balance"]
 MARGIN_LAG = 1
+MONEYFLOW = [
+    "$mf_buy_sm", "$mf_sell_sm", "$mf_buy_md", "$mf_sell_md",
+    "$mf_buy_lg", "$mf_sell_lg", "$mf_buy_elg", "$mf_sell_elg", "$mf_net_active",
+]
+FUNDAMENTAL = [
+    "$roe_ttm", "$q_roe", "$q_gross_margin", "$ocf_to_rev_ttm", "$accrual_ratio",
+    "$q_profit_yoy", "$q_sales_yoy", "$debt_to_assets",
+    "$pre_report_ep", "$forecast_yoy_mid", "$forecast_yoy_spread", "$forecast_type",
+    "$days_since_report",
+]
 DEBUG_START = "2015-01-01"
 DEBUG_END = "2021-12-31"
 PANELS = {"daily_basic": BASIC, "daily_industry": list(INDUSTRY)}
+OPTIONAL_PANELS = {
+    "margin": ("daily_margin", MARGIN),
+    "moneyflow": ("daily_moneyflow", MONEYFLOW),
+    "fundamental": ("daily_fundamental", FUNDAMENTAL),
+}
 
 
 def provider_dir():
@@ -31,7 +46,12 @@ def snapshot(root):
     handle = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(handle, fcntl.LOCK_SH)
-        yield _metadata(root), _margin_metadata(root)
+        yield {
+            "tier1": _metadata(root),
+            "margin": _optional_metadata(root, "margin", require_audit_sha=True),
+            "moneyflow": _optional_metadata(root, "moneyflow"),
+            "fundamental": _optional_metadata(root, "fundamental"),
+        }
     finally:
         os.close(handle)
 
@@ -59,23 +79,33 @@ def _metadata(root):
     return schema, audit
 
 
-def _margin_metadata(root):
-    paths = [root / "metadata/margin_schema.json", root / "metadata/margin_audit.json",
-             root / "panels/daily_margin.parquet"]
+def _optional_metadata(root, name, *, require_audit_sha=False):
+    panel_name = OPTIONAL_PANELS[name][0]
+    paths = [root / f"metadata/{name}_schema.json", root / f"metadata/{name}_audit.json",
+             root / f"panels/{panel_name}.parquet"]
     if not any(os.path.lexists(p) for p in paths):
         return None
     if not all(p.is_file() for p in paths):
-        raise ValueError("Incomplete margin store")
+        raise ValueError(f"Incomplete {name} store")
     schema, audit = (json.loads(path.read_text()) for path in paths[:2])
     if any(doc.get("schema_version") != 1 for doc in (schema, audit)) or audit.get("status") != "passed":
-        raise ValueError("Invalid margin schema or audit")
+        raise ValueError(f"Invalid {name} schema or audit")
     if not schema.get("generation") or schema["generation"] != audit.get("generation"):
-        raise ValueError("Margin generation mismatch")
+        raise ValueError(f"{name} generation mismatch")
     if type(schema.get("rows")) is not int or schema["rows"] != audit.get("rows"):
-        raise ValueError("Margin row count mismatch")
-    if not schema.get("sha256") or schema["sha256"] != audit.get("sha256"):
-        raise ValueError("Margin checksum mismatch")
+        raise ValueError(f"{name} row count mismatch")
+    if not schema.get("sha256"):
+        raise ValueError(f"Missing {name} checksum")
+    if require_audit_sha:
+        if schema["sha256"] != audit.get("sha256"):
+            raise ValueError(f"{name} checksum mismatch")
+    elif "sha256" in audit and schema["sha256"] != audit["sha256"]:
+        raise ValueError(f"{name} checksum mismatch")
     return schema
+
+
+def _margin_metadata(root):
+    return _optional_metadata(root, "margin", require_audit_sha=True)
 
 
 def lag_margin(frame, root, target):
@@ -108,13 +138,22 @@ def select_debug_index(index):
     return index[start:stop].remove_unused_levels()
 
 
-def write(frame, path, generation, margin_generation=None):
+def write(
+    frame,
+    path,
+    generation,
+    margin_generation=None,
+    moneyflow_generation=None,
+    fundamental_generation=None,
+):
     with pd.HDFStore(path, mode="w") as store:
         store.put("data", frame, format="fixed")
         attrs = store.get_storer("data").attrs
         attrs.tier1_generation = generation
         attrs.margin_generation = margin_generation
         attrs.margin_disclosure_lag = MARGIN_LAG if margin_generation else None
+        attrs.moneyflow_generation = moneyflow_generation
+        attrs.fundamental_generation = fundamental_generation
         attrs.qlib_provider = str(provider_dir())
 
 
@@ -128,13 +167,25 @@ def generate(output_dir=None):
     start, stop = full.index.slice_locs(pd.Timestamp(DEBUG_START), pd.Timestamp(DEBUG_END))
     debug = full.iloc[start:stop].copy()
     debug.index = debug.index.remove_unused_levels()
-    with snapshot(root) as (tier, margin):
-        generations = (tier[0]["generation"] if tier else None, margin["generation"] if margin else None)
+    with snapshot(root) as snaps:
+        tier = snaps["tier1"]
+        margin = snaps["margin"]
+        moneyflow = snaps["moneyflow"]
+        fundamental = snaps["fundamental"]
+        generations = (
+            tier[0]["generation"] if tier else None,
+            margin["generation"] if margin else None,
+            moneyflow["generation"] if moneyflow else None,
+            fundamental["generation"] if fundamental else None,
+        )
         write(full, out / "daily_pv_all.h5", *generations)
         write(debug, out / "daily_pv_debug.h5", *generations)
         panels = PANELS.copy() if tier else {}
-        if margin:
-            panels["daily_margin"] = MARGIN
+        optional_by_panel = {}
+        for key, (panel_name, cols) in OPTIONAL_PANELS.items():
+            if snaps[key]:
+                panels[panel_name] = cols
+                optional_by_panel[panel_name] = (key, snaps[key])
         if not panels:
             return
         full_index, debug_index = equities(full.index), equities(debug.index)
@@ -143,10 +194,11 @@ def generate(output_dir=None):
             path = root / f"panels/{name}.parquet"
             with path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            if name == "daily_margin":
-                if digest != margin["sha256"]:
-                    raise ValueError(f"Margin checksum mismatch: {path}")
-                rows = margin["rows"]
+            if name in optional_by_panel:
+                opt_key, opt_schema = optional_by_panel[name]
+                if digest != opt_schema["sha256"]:
+                    raise ValueError(f"{opt_key} checksum mismatch: {path}")
+                rows = opt_schema["rows"]
             else:
                 if any(doc.get("sha256", {}).get(path.name, digest) != digest for doc in tier):
                     raise ValueError(f"Tier 1 checksum mismatch: {path}")
@@ -158,8 +210,8 @@ def generate(output_dir=None):
                 raise ValueError(f"Unsorted or duplicate coordinates: {path}")
             frame = frame.loc["2008-12-29":]
             if list(frame) != fields:
-                if name == "daily_margin":
-                    raise ValueError(f"Invalid margin columns: {path}")
+                if name in optional_by_panel:
+                    raise ValueError(f"Invalid {name} columns: {path}")
                 frame = frame.loc[:, fields]
             if frame.index.names != full_index.names or not frame.index.equals(full_index):
                 missing, extra = full_index.difference(frame.index), frame.index.difference(full_index)
