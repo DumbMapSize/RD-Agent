@@ -157,6 +157,21 @@ def write(
         attrs.qlib_provider = str(provider_dir())
 
 
+def _common_panel_end(snaps):
+    ends = []
+    if snaps["tier1"]:
+        end = snaps["tier1"][0].get("scope", {}).get("end")
+        if end:
+            ends.append(str(end))
+    for key in OPTIONAL_PANELS:
+        schema = snaps[key]
+        if schema:
+            end = schema.get("scope", {}).get("end")
+            if end:
+                ends.append(str(end))
+    return min(ends) if ends else None
+
+
 def generate(output_dir=None):
     root = provider_dir()
     out = Path(output_dir or os.environ.get("QLIB_OUTPUT_DIR", "."))
@@ -164,10 +179,14 @@ def generate(output_dir=None):
     qlib.init(provider_uri=str(root))
     instruments = D.instruments()
     full = D.features(instruments, PV, freq="day").swaplevel().sort_index().loc["2008-12-29":].sort_index()
-    start, stop = full.index.slice_locs(pd.Timestamp(DEBUG_START), pd.Timestamp(DEBUG_END))
-    debug = full.iloc[start:stop].copy()
-    debug.index = debug.index.remove_unused_levels()
     with snapshot(root) as snaps:
+        common_end = _common_panel_end(snaps)
+        if common_end is not None:
+            full = full.loc[:common_end].copy()
+            full.index = full.index.remove_unused_levels()
+        start, stop = full.index.slice_locs(pd.Timestamp(DEBUG_START), pd.Timestamp(DEBUG_END))
+        debug = full.iloc[start:stop].copy()
+        debug.index = debug.index.remove_unused_levels()
         tier = snaps["tier1"]
         margin = snaps["margin"]
         moneyflow = snaps["moneyflow"]
@@ -208,7 +227,8 @@ def generate(output_dir=None):
                 raise ValueError(f"{name} row count mismatch: {path}")
             if not frame.index.is_monotonic_increasing or not frame.index.is_unique:
                 raise ValueError(f"Unsorted or duplicate coordinates: {path}")
-            frame = frame.loc["2008-12-29":]
+            frame = frame.loc["2008-12-29":common_end] if common_end is not None else frame.loc["2008-12-29":]
+            frame.index = frame.index.remove_unused_levels()
             if list(frame) != fields:
                 if name in optional_by_panel:
                     raise ValueError(f"Invalid {name} columns: {path}")

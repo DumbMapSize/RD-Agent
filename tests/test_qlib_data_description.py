@@ -517,3 +517,30 @@ def test_moneyflow_and_fundamental_publish_description_and_cache_digest(source_b
     assert all(f"{c}: float32" in description for c in generate.MONEYFLOW)
     assert all(f"{c}: float32" in description for c in generate.FUNDAMENTAL)
     assert "daily_moneyflow.h5" in description and "daily_fundamental.h5" in description
+
+
+def test_generate_aligns_to_common_panel_end_when_one_panel_trails(source_bundle, tmp_path):
+    import json
+
+    generate, root, _, _, pv = source_bundle
+    # Truncate tier1 basic & industry to 2015-01-06 while pv and moneyflow extend to 2022-01-04
+    cutoff = "2015-01-06"
+    for name in ("basic", "industry"):
+        p = root / f"panels/daily_{name}.parquet"
+        df = pd.read_parquet(p).loc[:cutoff]
+        df.index = df.index.remove_unused_levels()
+        df.to_parquet(p)
+        n_rows = len(df)
+    for name in ("schema", "audit"):
+        p = root / f"metadata/tier1_{name}.json"
+        doc = json.loads(p.read_text())
+        doc["rows"] = n_rows
+        doc["scope"] = {"start": "2014-12-31", "end": cutoff}
+        p.write_text(json.dumps(doc))
+    add_optional_panel(source_bundle, "moneyflow", generation="mf1", value=3.0)
+    out = tmp_path / "common_out"
+    generate.generate(out)
+    pv_out = pd.read_hdf(out / "daily_pv_all.h5", "data")
+    mf_out = pd.read_hdf(out / "daily_moneyflow_all.h5", "data")
+    assert pv_out.index.get_level_values("datetime").max() == pd.Timestamp(cutoff)
+    assert mf_out.index.equals(generate.equities(pv_out.index))
